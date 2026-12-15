@@ -150,10 +150,10 @@ impl ApplicationHandler for FlowScaleApp {
         let (target_win, target_info) = windows
             .into_iter()
             .find(|(_, info)| {
-                if info.app_name.contains("flowscale")
-                    || info.app_name.contains("Terminal")
-                    || info.app_name.contains("Zed")
-                {
+                if matches!(
+                    info.app_name.as_str(),
+                    "flowscale-macos" | "Finder" | "Zed" | "Terminal" | "Spotlight" | "Dock" | "Window Server" | "Центр уведомлений" | "Control Center"
+                ) || info.width < 300 || info.height < 200 {
                     return false;
                 }
                 if let Some(ref f) = filter {
@@ -201,6 +201,7 @@ impl ApplicationHandler for FlowScaleApp {
         let capture = ScreenCapture::start(device, target_win, pixel_w, pixel_h, 60)
             .expect("Failed to start ScreenCaptureKit");
 
+        overlay::start_global_hotkeys();
         window.request_redraw();
         self.window = Some(window);
         self.presenter = Some(presenter);
@@ -258,6 +259,42 @@ impl ApplicationHandler for FlowScaleApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                for hk in overlay::drain_global_hotkeys() {
+                    match hk {
+                        overlay::GlobalHotkey::ToggleOverlay => self.toggle_overlay_mode(),
+                        overlay::GlobalHotkey::CycleMode => {
+                            self.settings.fg_mode = match self.settings.fg_mode {
+                                FgMode::Off => FgMode::X2,
+                                FgMode::X2 => FgMode::X3,
+                                FgMode::X3 => FgMode::X4,
+                                FgMode::X4 => FgMode::Off, _ => FgMode::X2, _ => FgMode::X2,
+                            };
+                            self.rebuild_pacer();
+                        }
+                        overlay::GlobalHotkey::ToggleNeural => {
+                            if let Some(fg) = &mut self.framegen {
+                                fg.use_neural = !fg.use_neural;
+                            }
+                        }
+                        overlay::GlobalHotkey::CycleQuality => {
+                            self.settings.fg_quality = match self.settings.fg_quality {
+                                FgQuality::Performance => FgQuality::Balanced,
+                                FgQuality::Balanced => FgQuality::Quality,
+                                FgQuality::Quality => FgQuality::Performance,
+                            };
+                            if let Some(fg) = &mut self.framegen {
+                                fg.apply_settings(self.settings.fg_quality, self.settings.artifact_suppression);
+                            }
+                        }
+                        overlay::GlobalHotkey::ToggleSplit => {
+                            self.split_screen = !self.split_screen;
+                        }
+                        overlay::GlobalHotkey::Quit => {
+                            event_loop.exit();
+                            return;
+                        }
+                    }
+                }
                 let (Some(capture), Some(fg), Some(presenter)) =
                     (&self.capture, &mut self.framegen, &self.presenter)
                 else {

@@ -1,8 +1,8 @@
 # FlowScale-macOS
 
-**Native, open-source optical-flow frame generation for macOS**, written in Rust and powered by **Metal** compute shaders and **ScreenCaptureKit**.
+**Native, open-source neural & optical-flow frame generation for macOS**, written in Rust and powered by **Apple Metal** compute shaders and **ScreenCaptureKit**.
 
-FlowScale captures any macOS application window with zero CPU memory copies (`IOSurface` -> `MTLTexture`), estimates coarse-to-fine optical flow on the GPU, synthesizes intermediate frames (`x2` / `x3` / `x4`), and presents them via `CAMetalLayer`.
+FlowScale captures macOS application windows with zero CPU memory copies (`IOSurface` -> `MTLTexture`), synthesizes intermediate frames (`x2` / `x3` / `x4`) using either the **5-scale `FlowMaskLite` FP16 neural network (`FSNW v3`)** or classic coarse-to-fine optical flow, and presents them through a borderless, click-through native macOS overlay with a live GPU-assisted HUD.
 
 > **Note:** This repository is a native Apple Silicon / macOS port of [FlowScale](https://github.com) (originally written in C++ / Direct3D 11 for Windows). The original Windows C++ source code is preserved in the `windows-cpp` branch.
 
@@ -10,11 +10,12 @@ FlowScale captures any macOS application window with zero CPU memory copies (`IO
 
 ## Key Features
 
-- **Pure Compute Optical Flow (No ML / ONNX Overhead):** Runs 5 custom Metal Shading Language (MSL) compute kernels (`rgba_to_y`, `downsample2x`, `flow_coarse`, `flow_refine`, `warp_blend`) directly on Apple GPU cores.
-- **Zero-Copy Window Capture:** Uses Apple's `ScreenCaptureKit` (`SCStream`) backed by hardware `IOSurface` textures bound directly into Metal (`newTextureWithDescriptor:iosurface:plane:`).
-- **Frame Generation Multipliers (`x2` / `x3` / `x4`):** Driven by a deterministic temporal state machine (`PacerMath`) supporting standard interpolation as well as bounded predictive extrapolation (`t <= 1.04`).
-- **Occlusion-Aware Bidirectional Warping:** Combines uniqueness, patch texture energy, and photometric consistency checks to suppress ghosting and fallback cleanly on disoccluded regions.
-- **Modern Safe Rust Bindings:** Built exclusively on the `objc2` ecosystem (`objc2-metal`, `objc2-screen-capture-kit`, `objc2-quartz-core`) and `winit`.
+- **Neural `FlowMaskLite` (`FSNW v3`) on Metal FP16:** Runs a 5-scale convolutional optical-flow and occlusion-mask network (`neural_flow.metal` + `neural_warp.metal`) using `half4` SIMD math and `10x10` threadgroup tile caching directly on Apple GPU cores (`models/neural_hlsl_weights.bin`).
+- **Classic Optical-Flow Fallback:** Includes 5 hand-tuned Metal compute kernels (`rgba_to_y`, `downsample2x`, `flow_coarse`, `flow_refine`, `warp_blend`) for zero-weight environments.
+- **Anti-Ringing Lanczos-3 Spatial Upscaler:** Optional 6x6 separable sinc upscaling kernel (`lanczos3.metal`) with local min/max clamping to eliminate ringing halos.
+- **Zero-Copy Window Capture:** Uses `ScreenCaptureKit` (`SCStream`) backed by hardware `IOSurface` textures bound directly into Metal (`newTextureWithDescriptor:iosurface:plane:`).
+- **Native Click-Through Overlay & Live HUD:** Runs as an `NSApplicationActivationPolicyAccessory` background overlay (hidden from Dock) that tracks target window bounds, auto-hides when switching apps, passes mouse/keyboard input through to the game, and renders a live Cocoa telemetry HUD.
+- **Standalone `.app` Bundle Packaging:** Includes `build_app.sh` to package a double-clickable `FlowScale.app` bundle for macOS.
 
 ---
 
@@ -26,17 +27,18 @@ ScreenCaptureKit (SCStream)
        ▼
 MTLTexture (BGRA8Unorm)
        │
-       ├──► [1] rgba_to_y.metal      (2x2 box luma -> 1/2 resolution)
-       ├──► [2] downsample2x.metal   (2x2 box luma -> 1/4 resolution)
-       ├──► [3] flow_coarse.metal    (5-sample cross SAD search at 1/4 res)
-       ├──► [4] flow_refine.metal    (Local refinement + parabolic sub-pixel fit at 1/2 res)
-       └──► [5] warp_blend.metal     (Confidence & occlusion-aware bidirectional warp)
+       ├──► [NEURAL]  neural_flow.metal (5-scale FP16 FlowMaskLite, FSNW v3)
+       │              └──► neural_warp.metal (Occlusion-masked bidirectional warp)
+       │
+       ├──► [CLASSIC] rgba_to_y -> downsample2x -> flow_coarse -> flow_refine -> warp_blend
+       │
+       └──► [OPTIONAL] lanczos3.metal (6x6 anti-ringing spatial upscaler)
                  │
                  ▼
-         PacerMath Scheduler (Real / Generated(t) / Current)
+         PacerMath Scheduler (Real / Generated(t) / Current, Predictive t <= 1.04)
                  │
                  ▼
-         Presenter (CAMetalLayer + Aspect-Fit Bilinear Shader)
+         Native Overlay (NSStatusWindowLevel + CAMetalLayer + Cocoa FPS HUD)
 ```
 
 ---
@@ -45,56 +47,54 @@ MTLTexture (BGRA8Unorm)
 
 - **macOS 13.0 (Ventura)** or newer (Apple Silicon M1/M2/M3/M4 recommended)
 - **Rust toolchain** (`rustup` / `cargo` 1.80+)
-- **Screen Recording permission** granted to your terminal emulator (Terminal, iTerm2, Zed, Ghostty, etc.) in *System Settings -> Privacy & Security -> Screen & System Audio Recording*
+- **Screen Recording permission** granted to your terminal emulator or `FlowScale.app` in *System Settings -> Privacy & Security -> Screen & System Audio Recording*
 
 ---
 
-## Build & Run
+## Build, Run & Package `.app`
 
 ```bash
 # Clone the repository
 git clone https://github.com
 cd FlowScale-Rust
 
-# Run unit & GPU shader compilation tests
+# Run unit & GPU Metal shader / neural inference tests
 cargo test
 
-# Build and run in release mode (auto-selects the first non-terminal window)
+# Run in native borderless click-through overlay mode (auto-tracks active window)
 cargo run --release
 
-# Target a specific window by application name, window title substring, or CGWindowID
+# Target a specific application or window ID
+cargo run --release -- java
 cargo run --release -- Firefox
-cargo run --release -- 87
+
+# Run in standard windowed mode with interactive hotkeys
+cargo run --release -- java --windowed
+
+# Package standalone FlowScale.app bundle (no terminal required)
+chmod +x build_app.sh && ./build_app.sh
 ```
 
 ---
 
-## Controls & Hotkeys
+## Controls & Hotkeys (Windowed Mode)
 
 | Key | Action |
 | :--- | :--- |
-| **`Space`** | Cycle frame generation mode: `Off (x1)` -> `x2` -> `x3` -> `x4` |
-| **`Q`** | Cycle optical flow quality preset: `Performance` -> `Balanced` -> `Quality` |
+| **`N`** | Toggle frame generation engine: **`NEURAL` (`FlowMaskLite`)** <-> **`CLASSIC`** |
+| **`Space`** | Cycle frame generation multiplier: `Off (x1)` -> `x2` -> `x3` -> `x4` |
+| **`Q`** | Cycle quality preset: `Performance` -> `Balanced` -> `Quality` |
+| **`U`** | Toggle **Lanczos-3** anti-ringing spatial upscaler |
+| **`P`** | Toggle **Predictive** extrapolation (`t_max = 1.04`) for lower input latency |
+| **`V`** | Toggle **Split-Screen** ("Before / After") comparison view |
+| **`C`** | Toggle `30 FPS` input capture limiter (`uncap` <-> `30cap`) |
+| **`F`** | Toggle **Native Borderless Click-Through Overlay** mode |
 | **`Esc`** | Stop capture and exit |
-
-Live telemetry (`In FPS -> Out FPS`, generated frame rate, active mode, and quality preset) is displayed in real time in the window title bar.
-
----
-
-## Roadmap
-
-- [x] Port all 5 HLSL optical-flow compute shaders to Metal Shading Language (MSL)
-- [x] Port frame pacing state machine (`PacerMath`) and quality presets (`Settings`)
-- [x] Build `objc2-metal` compute dispatch pipeline (`FrameGen`)
-- [x] Implement `CAMetalLayer` aspect-preserving presenter (`Presenter`)
-- [x] Implement zero-copy `ScreenCaptureKit` -> `IOSurface` capture (`ScreenCapture`)
-- [ ] Native **Borderless Topmost Overlay** mode (`F`) matching target window bounds
-- [ ] Full **Retina (`scale_factor = 2.0`)** native capture & presentation scaling
-- [ ] Interactive **Split-Screen ("Before / After")** comparison slider (`V`)
 
 ---
 
 ## Disclaimer & License
 
 - FlowScale never injects into target processes; it captures window output strictly through official macOS `ScreenCaptureKit` APIs.
+- Neural network weights (`models/neural_hlsl_weights.bin`) are ported from the upstream `FlowScale` `FSNW v3` specification.
 - Licensed under the **MIT License** (see `LICENSE` for details).

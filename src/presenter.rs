@@ -51,6 +51,8 @@ impl Presenter {
         layer.setFramebufferOnly(true);
         layer.setOpaque(true);
         layer.setDisplaySyncEnabled(true);
+        layer.setDisplaySyncEnabled(true);
+        layer.setDisplaySyncEnabled(true);
         layer.setContentsScale(window.scale_factor());
         layer.setDrawableSize(NSSize::new(w as f64, h as f64));
 

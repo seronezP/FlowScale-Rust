@@ -30,6 +30,7 @@ pub struct CapturedFrame {
 #[derive(Debug, Clone)]
 pub struct WindowInfo {
     pub window_id: u32,
+    pub owner_pid: i32,
     pub title: String,
     pub app_name: String,
     pub x: f64,
@@ -132,6 +133,8 @@ pub struct ScreenCapture {
     target_window: Retained<SCWindow>,
     _delegate: Retained<CaptureDelegate>,
     latest: Arc<Mutex<Option<CapturedFrame>>>,
+    window_id: u32,
+    owner_pid: i32,
 }
 
 impl ScreenCapture {
@@ -169,6 +172,11 @@ impl ScreenCapture {
                 continue;
             }
             let window_id = unsafe { win.windowID() };
+            let owner_pid = unsafe {
+                win.owningApplication()
+                    .map(|a| a.processID())
+                    .unwrap_or(0)
+            };
             let title = unsafe { win.title() }
                 .map(|s| s.to_string())
                 .unwrap_or_default();
@@ -195,6 +203,7 @@ impl ScreenCapture {
                 win.clone(),
                 WindowInfo {
                     window_id,
+                    owner_pid,
                     title,
                     app_name,
                     x: frame.origin.x,
@@ -273,16 +282,33 @@ impl ScreenCapture {
         rx.recv_timeout(Duration::from_secs(5))
             .map_err(|_| "Timeout starting SCStream")??;
 
+        let window_id = unsafe { window.windowID() };
+        let owner_pid = unsafe {
+            window.owningApplication()
+                .map(|a| a.processID())
+                .unwrap_or(0)
+        };
+
         Ok(Self {
             stream,
             target_window: window,
             _delegate: delegate,
             latest,
+            window_id,
+            owner_pid,
         })
     }
 
     pub fn take_latest(&self) -> Option<CapturedFrame> {
         self.latest.lock().ok().and_then(|mut g| g.take())
+    }
+
+    pub fn window_id(&self) -> u32 {
+        self.window_id
+    }
+
+    pub fn owner_pid(&self) -> i32 {
+        self.owner_pid
     }
 
     /// Returns current logical (x, y, width, height) of the captured window on screen
