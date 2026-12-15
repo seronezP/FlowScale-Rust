@@ -1,0 +1,3 @@
+*.rs linguist-detectable=true
+*.metal linguist-language=Metal linguist-detectable=true
+reference_cpp/** linguist-vendored
