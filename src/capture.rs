@@ -1,0 +1,291 @@
+use std::ffi::c_void;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{define_class, msg_send, AnyThread, DefinedClass};
+use objc2_core_media::CMSampleBuffer;
+use objc2_core_video::CVImageBuffer;
+use objc2_foundation::{NSError, NSObject, NSObjectProtocol};
+use objc2_io_surface::IOSurfaceRef;
+use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTexture, MTLTextureDescriptor, MTLTextureUsage};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamOutput,
+    SCStreamOutputType, SCWindow,
+};
+
+extern "C" {
+    // Get Rule: возвращает незаретейненный указатель на IOSurfaceRef
+    fn CVPixelBufferGetIOSurface(pixel_buffer: &CVImageBuffer) -> *mut IOSurfaceRef;
+    fn CFRetain(cf: *const c_void) -> *const c_void;
+    fn CFRelease(cf: *const c_void);
+}
+
+pub struct CapturedFrame {
+    pub texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    pub timestamp: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowInfo {
+    pub window_id: u32,
+    pub title: String,
+    pub app_name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+struct DelegateIvars {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    latest: Arc<Mutex<Option<CapturedFrame>>>,
+    start_time: Instant,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = AnyThread]
+    #[ivars = DelegateIvars]
+    struct CaptureDelegate;
+
+    unsafe impl NSObjectProtocol for CaptureDelegate {}
+
+    unsafe impl SCStreamOutput for CaptureDelegate {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        unsafe fn stream_didOutputSampleBuffer_ofType(
+            &self,
+            _stream: &SCStream,
+            sample_buffer: &CMSampleBuffer,
+            output_type: SCStreamOutputType,
+        ) {
+            if output_type != SCStreamOutputType::Screen {
+                return;
+            }
+            let Some(image_buf) = sample_buffer.image_buffer() else {
+                return;
+            };
+            let raw_surface = unsafe { CVPixelBufferGetIOSurface(&image_buf) };
+            if raw_surface.is_null() {
+                return;
+            }
+
+            // Ретейним IOSurface на время создания MTLTexture, затем отпускаем
+            unsafe { CFRetain(raw_surface as *const c_void) };
+            let io_surface = unsafe { &*raw_surface };
+
+            let w = io_surface.width();
+            let h = io_surface.height();
+            if w == 0 || h == 0 {
+                unsafe { CFRelease(raw_surface as *const c_void) };
+                return;
+            }
+
+            let desc = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::BGRA8Unorm,
+                    w,
+                    h,
+                    false,
+                )
+            };
+            desc.setUsage(MTLTextureUsage::ShaderRead);
+
+            let tex_opt = self
+                .ivars()
+                .device
+                .newTextureWithDescriptor_iosurface_plane(&desc, io_surface, 0);
+
+            unsafe { CFRelease(raw_surface as *const c_void) };
+
+            let Some(tex) = tex_opt else {
+                return;
+            };
+
+            let ts = self.ivars().start_time.elapsed().as_secs_f64();
+            if let Ok(mut guard) = self.ivars().latest.lock() {
+                *guard = Some(CapturedFrame {
+                    texture: tex,
+                    timestamp: ts,
+                });
+            }
+        }
+    }
+);
+
+impl CaptureDelegate {
+    fn new(
+        device: Retained<ProtocolObject<dyn MTLDevice>>,
+        latest: Arc<Mutex<Option<CapturedFrame>>>,
+    ) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(DelegateIvars {
+            device,
+            latest,
+            start_time: Instant::now(),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+pub struct ScreenCapture {
+    stream: Retained<SCStream>,
+    _delegate: Retained<CaptureDelegate>,
+    latest: Arc<Mutex<Option<CapturedFrame>>>,
+}
+
+impl ScreenCapture {
+    pub fn list_windows() -> Result<Vec<(Retained<SCWindow>, WindowInfo)>, String> {
+        let (tx, rx) = mpsc::channel();
+        let block = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
+            if !err.is_null() {
+                let e = unsafe { &*err };
+                let _ = tx.send(Err(format!("SCShareableContent error: {:?}", e)));
+                return;
+            }
+            if content.is_null() {
+                let _ = tx.send(Err("Null SCShareableContent".to_string()));
+                return;
+            }
+            let content = unsafe { Retained::retain(content).unwrap() };
+            let _ = tx.send(Ok(content));
+        });
+
+        unsafe {
+            SCShareableContent::getShareableContentWithCompletionHandler(&block);
+        }
+
+        let content = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| {
+            "Timeout waiting for Screen Recording permission / SCShareableContent"
+        })??;
+
+        let windows = unsafe { content.windows() };
+        let mut result = Vec::new();
+        for win in windows.iter() {
+            let frame = unsafe { win.frame() };
+            let w = frame.size.width as u32;
+            let h = frame.size.height as u32;
+            if w < 200 || h < 200 {
+                continue;
+            }
+            let window_id = unsafe { win.windowID() };
+            let title = unsafe { win.title() }
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let app_name = unsafe { win.owningApplication() }
+                .map(|app| unsafe { app.applicationName() }.to_string())
+                .unwrap_or_default();
+
+            if matches!(
+                app_name.as_str(),
+                "Dock"
+                    | "Window Server"
+                    | "Control Center"
+                    | "SystemUIServer"
+                    | "Notification Center"
+                    | "Обои"
+                    | "Wallpaper"
+                    | ""
+            ) || title.is_empty()
+            {
+                continue;
+            }
+
+            result.push((
+                win.clone(),
+                WindowInfo {
+                    window_id,
+                    title,
+                    app_name,
+                    width: w,
+                    height: h,
+                },
+            ));
+        }
+        Ok(result)
+    }
+
+    pub fn start(
+        device: Retained<ProtocolObject<dyn MTLDevice>>,
+        window: &SCWindow,
+        width: u32,
+        height: u32,
+        target_fps: u32,
+    ) -> Result<Self, String> {
+        let filter = unsafe {
+            SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), window)
+        };
+        let config = unsafe { SCStreamConfiguration::new() };
+        unsafe {
+            config.setWidth(width as usize);
+            config.setHeight(height as usize);
+            config.setPixelFormat(0x42475241); // 'BGRA'
+            config.setQueueDepth(3);
+            config.setShowsCursor(false);
+            let interval = objc2_core_media::CMTime {
+                value: 1,
+                timescale: target_fps.max(1) as i32,
+                flags: objc2_core_media::CMTimeFlags(1),
+                epoch: 0,
+            };
+            config.setMinimumFrameInterval(interval);
+        }
+
+        let latest = Arc::new(Mutex::new(None));
+        let delegate = CaptureDelegate::new(device, latest.clone());
+
+        let stream = unsafe {
+            SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                &filter,
+                &config,
+                None,
+            )
+        };
+
+        let proto_delegate: &ProtocolObject<dyn SCStreamOutput> =
+            ProtocolObject::from_ref(&*delegate);
+        unsafe {
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    proto_delegate,
+                    SCStreamOutputType::Screen,
+                    None,
+                )
+                .map_err(|e| format!("Failed to add SCStreamOutput: {:?}", e))?;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let start_block = RcBlock::new(move |err: *mut NSError| {
+            if !err.is_null() {
+                let e = unsafe { &*err };
+                let _ = tx.send(Err(format!("SCStream start error: {:?}", e)));
+            } else {
+                let _ = tx.send(Ok(()));
+            }
+        });
+
+        unsafe {
+            stream.startCaptureWithCompletionHandler(Some(&start_block));
+        }
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "Timeout starting SCStream")??;
+
+        Ok(Self {
+            stream,
+            _delegate: delegate,
+            latest,
+        })
+    }
+
+    pub fn take_latest(&self) -> Option<CapturedFrame> {
+        self.latest.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+impl Drop for ScreenCapture {
+    fn drop(&mut self) {
+        unsafe {
+            self.stream.stopCaptureWithCompletionHandler(None);
+        }
+    }
+}

@@ -1,0 +1,71 @@
+[package]
+name = "flowscale-macos"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Базовый рантайм Objective-C и Foundation
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSError",
+    "NSGeometry",
+    "NSObjCRuntime",
+    "NSString",
+    "NSThread",
+] }
+
+# Metal (устройство, очереди, compute-пайплайны, текстуры, сэмплеры)
+objc2-metal = { version = "0.3", features = [
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLSampler",
+    "MTLTexture",
+    "MTLTypes",
+    "objc2-io-surface",
+    "objc2-io-surface",
+    "objc2-io-surface",
+] }
+
+# QuartzCore (CAMetalLayer для вывода на экран с низкой задержкой)
+objc2-quartz-core = { version = "0.3", features = [
+    "CALayer",
+    "CAMetalLayer",
+] }
+
+# Захват окон/экрана на macOS (ScreenCaptureKit)
+objc2-screen-capture-kit = { version = "0.3", features = [
+    "SCContentSharingPicker",
+    "SCError",
+    "SCScreenshotManager",
+    "SCShareableContent",
+    "SCStream",
+] }
+
+# CoreMedia / CoreVideo / IOSurface для zero-copy передачи кадров из SCStream в MTLTexture
+objc2-core-media = { version = "0.3", features = ["CMSampleBuffer"] }
+objc2-core-video = { version = "0.3", features = ["CVPixelBuffer", "CVMetalTexture", "CVMetalTextureCache"] }
+objc2-io-surface = { version = "0.3", features = ["IOSurfaceRef"] }
+
+# Окно и управление
+winit = "0.30"
+raw-window-handle = "0.6"
+bytemuck = { version = "1.21", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+block2 = "0.6"
