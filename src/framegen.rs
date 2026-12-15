@@ -1,3 +1,4 @@
+use crate::neural::NeuralFlowGen;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -57,6 +58,9 @@ pub struct FrameGen {
     tau: f32,
     k_occ: f32,
     clamp_frac: f32,
+
+    neural: Option<NeuralFlowGen>,
+    pub use_neural: bool,
 }
 
 impl FrameGen {
@@ -97,6 +101,12 @@ impl FrameGen {
         let flow_b = make_texture(&device, gw, gh, MTLPixelFormat::RGBA16Float)?;
         let out = make_texture(&device, src_w, src_h, MTLPixelFormat::BGRA8Unorm)?;
 
+        let mut neural = NeuralFlowGen::try_load(&device, queue.clone(), src_w, src_h, 0.5).ok();
+        if let Some(n) = &mut neural {
+            n.performance_mode = quality == FgQuality::Performance;
+        }
+        let use_neural = neural.is_some();
+
         Ok(Self {
             device,
             queue,
@@ -126,6 +136,8 @@ impl FrameGen {
             tau,
             k_occ,
             clamp_frac,
+            neural,
+            use_neural,
         })
     }
 
@@ -139,6 +151,10 @@ impl FrameGen {
         let sup = artifact_sup.clamp(0.0, 1.0);
         self.clamp_frac = 0.020 + 0.060 * (1.0 - sup);
         self.k_occ = 8.0 + 12.0 * sup;
+
+        if let Some(n) = &mut self.neural {
+            n.performance_mode = quality == FgQuality::Performance;
+        }
     }
 
     pub fn reset_history(&mut self) {
@@ -193,6 +209,10 @@ impl FrameGen {
         if self.has_cur {
             std::mem::swap(&mut self.a, &mut self.b);
             self.has_prev = true;
+        }
+
+        if let Some(n) = &mut self.neural {
+            n.invalidate_pyramid();
         }
 
         let cmd = self
@@ -349,6 +369,17 @@ impl FrameGen {
             return &self.b.rgba;
         }
 
+        // Compute flow_clamp early so both neural and traditional paths can use it
+        let flow_clamp_val = self.flow_clamp_px();
+
+        if self.use_neural {
+            if let Some(neural) = &mut self.neural {
+                let out = neural.generate(&self.a.rgba, &self.b.rgba, t);
+                self.has_output = true;
+                return out;
+            }
+        }
+
         let cmd = self
             .queue
             .commandBuffer()
@@ -363,7 +394,7 @@ impl FrameGen {
             t_param: (t as f32).clamp(0.0, 1.04),
             tau: self.tau,
             k_occ: self.k_occ,
-            flow_clamp: self.flow_clamp_px(),
+            flow_clamp: flow_clamp_val,
             grid_step: self.grid_step,
             ..Default::default()
         };
@@ -387,6 +418,21 @@ impl FrameGen {
         cmd.commit();
         self.has_output = true;
         &self.out
+    }
+
+    /// Synthesizes an intermediate frame at t and returns (generated_tex, prev_tex) for split-screen comparison
+    pub fn generate_pair(
+        &mut self,
+        t: f64,
+    ) -> (
+        &ProtocolObject<dyn MTLTexture>,
+        &ProtocolObject<dyn MTLTexture>,
+    ) {
+        if !self.ready() {
+            return (&self.b.rgba, &self.b.rgba);
+        }
+        let _ = self.generate(t);
+        (&self.out, &self.a.rgba)
     }
 }
 

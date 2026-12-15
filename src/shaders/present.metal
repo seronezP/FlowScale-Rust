@@ -4,6 +4,8 @@ using namespace metal;
 struct PresentUniforms {
     float2 scale;
     float2 offset;
+    float  splitX;
+    int    isGenerated;
 };
 
 struct VertexOut {
@@ -11,7 +13,6 @@ struct VertexOut {
     float2 uv;
 };
 
-// Fullscreen triangle without vertex buffer (3 vertices cover the entire screen)
 vertex VertexOut present_vs(uint vid [[vertex_id]]) {
     float2 pos = float2((vid << 1) & 2, vid & 2);
     VertexOut out;
@@ -21,15 +22,25 @@ vertex VertexOut present_vs(uint vid [[vertex_id]]) {
 }
 
 fragment float4 present_fs(
-    VertexOut in                       [[stage_in]],
-    texture2d<float, access::sample> tex [[texture(0)]],
-    sampler samLinear                  [[sampler(0)]],
-    constant PresentUniforms& u        [[buffer(0)]])
+    VertexOut in                          [[stage_in]],
+    texture2d<float, access::sample> tex  [[texture(0)]],
+    texture2d<float, access::sample> orig [[texture(1)]],
+    sampler samLinear                     [[sampler(0)]],
+    constant PresentUniforms& u           [[buffer(0)]])
 {
-    // Convert screen UV [0..1] to texture coordinates accounting for black bars (aspect-fit)
     float2 uv = (in.uv - u.offset) / u.scale;
-    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
-        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float3 baseColor = float3(0.0f);
+    if (uv.x >= 0.0f && uv.x <= 1.0f && uv.y >= 0.0f && uv.y <= 1.0f) {
+        if (in.uv.x < u.splitX) {
+            baseColor = orig.sample(samLinear, uv, level(0.0f)).rgb;
+        } else {
+            baseColor = tex.sample(samLinear, uv, level(0.0f)).rgb;
+        }
     }
-    return float4(tex.sample(samLinear, uv, level(0.0f)).rgb, 1.0f);
+
+    if (u.splitX > 0.01f && abs(in.uv.x - u.splitX) < 0.0015f) {
+        baseColor = float3(1.0f);
+    }
+
+    return float4(baseColor, 1.0f);
 }

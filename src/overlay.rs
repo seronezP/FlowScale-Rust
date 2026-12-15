@@ -1,0 +1,118 @@
+use objc2::msg_send;
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::Window;
+
+pub fn set_native_overlay(window: &Window, enabled: bool) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    unsafe {
+        let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
+        let ns_window: *mut AnyObject = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return;
+        }
+        if enabled {
+            let _: () = msg_send![ns_window, setLevel: 25isize];
+            let behavior: usize = (1 << 0) | (1 << 8);
+            let _: () = msg_send![ns_window, setCollectionBehavior: behavior];
+            let _: () = msg_send![ns_window, setIgnoresMouseEvents: true];
+            let _: () = msg_send![ns_window, setHasShadow: false];
+            let _: () = msg_send![ns_window, orderFrontRegardless];
+        } else {
+            let _: () = msg_send![ns_window, setIgnoresMouseEvents: false];
+            let _: () = msg_send![ns_window, setLevel: 0isize];
+            let _: () = msg_send![ns_window, setCollectionBehavior: 0usize];
+            let _: () = msg_send![ns_window, setHasShadow: true];
+        }
+    }
+}
+
+pub fn snap_to_sc_rect(window: &Window, sc_x: f64, sc_y: f64, sc_w: f64, sc_h: f64) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    unsafe {
+        let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
+        let ns_window: *mut AnyObject = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return;
+        }
+        let screen_cls = AnyClass::get(c"NSScreen").unwrap();
+        let screens: *mut AnyObject = msg_send![screen_cls, screens];
+        let count: usize = msg_send![screens, count];
+        let primary_height = if count > 0 {
+            let first: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
+            let frame: NSRect = msg_send![first, frame];
+            frame.size.height
+        } else {
+            900.0
+        };
+        let cocoa_y = primary_height - (sc_y + sc_h);
+        let target_rect = NSRect::new(
+            NSPoint::new(sc_x, cocoa_y),
+            NSSize::new(sc_w.max(1.0), sc_h.max(1.0)),
+        );
+        let _: () = msg_send![ns_window, setFrame: target_rect, display: true];
+    }
+}
+
+pub fn update_hud_text(window: &Window, text: &str) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+
+    unsafe {
+        let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
+        let view_bounds: NSRect = msg_send![ns_view, bounds];
+        let hud_rect = NSRect::new(
+            NSPoint::new(12.0, (view_bounds.size.height - 34.0).max(4.0)),
+            NSSize::new(560.0, 24.0),
+        );
+
+        let ns_text = NSString::from_str(text);
+        let subviews: *mut AnyObject = msg_send![ns_view, subviews];
+        let count: usize = msg_send![subviews, count];
+
+        if count > 0 {
+            let label: *mut AnyObject = msg_send![subviews, objectAtIndex: 0usize];
+            let _: () = msg_send![label, setFrame: hud_rect];
+            let _: () = msg_send![label, setStringValue: &*ns_text];
+            return;
+        }
+
+        let tf_cls = AnyClass::get(c"NSTextField").unwrap();
+        let alloc: *mut AnyObject = msg_send![tf_cls, alloc];
+        let label: *mut AnyObject = msg_send![alloc, initWithFrame: hud_rect];
+
+        let _: () = msg_send![label, setBezeled: false];
+        let _: () = msg_send![label, setDrawsBackground: true];
+        let _: () = msg_send![label, setEditable: false];
+        let _: () = msg_send![label, setSelectable: false];
+
+        let color_cls = AnyClass::get(c"NSColor").unwrap();
+        let bg: *mut AnyObject = msg_send![color_cls, colorWithRed: 0.05f64, green: 0.05f64, blue: 0.08f64, alpha: 0.72f64];
+        let fg: *mut AnyObject = msg_send![color_cls, whiteColor];
+        let _: () = msg_send![label, setBackgroundColor: bg];
+        let _: () = msg_send![label, setTextColor: fg];
+
+        let font_cls = AnyClass::get(c"NSFont").unwrap();
+        let font: *mut AnyObject =
+            msg_send![font_cls, monospacedSystemFontOfSize: 12.0f64, weight: 0.4f64];
+        let _: () = msg_send![label, setFont: font];
+        let _: () = msg_send![label, setStringValue: &*ns_text];
+
+        let _: () = msg_send![ns_view, addSubview: label];
+    }
+}

@@ -1,7 +1,7 @@
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
-use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLFunction, MTLLibrary};
+use objc2_metal::{MTLDevice, MTLFunction, MTLLibrary};
 
 // Constant buffer structure (per AGENTS.md, 48 bytes size)
 #[repr(C)]
@@ -28,6 +28,13 @@ pub const DOWNSAMPLE2X_SHADER: &str = include_str!("downsample2x.metal");
 pub const FLOW_COARSE_SHADER: &str = include_str!("flow_coarse.metal");
 pub const FLOW_REFINE_SHADER: &str = include_str!("flow_refine.metal");
 pub const WARP_BLEND_SHADER: &str = include_str!("warp_blend.metal");
+pub const LANCZOS3_SHADER: &str = include_str!("lanczos3.metal");
+pub const NEURAL_FLOW_SHADER: &str = include_str!("neural_flow.metal");
+pub const NEURAL_FLOW_KERNEL: &str = "neural_flow";
+pub const NEURAL_WARP_SHADER: &str = include_str!("neural_warp.metal");
+pub const NEURAL_WARP_KERNEL: &str = "neural_warp";
+
+pub const LANCZOS3_KERNEL: &str = "lanczos3_upscale";
 
 // Kernel function names from each shader
 pub const RGBA_TO_Y_KERNEL: &str = "rgba_to_y";
@@ -79,6 +86,7 @@ pub fn compile_library(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2_metal::MTLCreateSystemDefaultDevice;
 
     /// Integration test: compiles all 5 shaders and checks for kernel functions
     #[test]
@@ -96,6 +104,12 @@ mod tests {
             .expect("Failed to compile flow_refine");
         let warp_blend_func = compile_kernel(&device, WARP_BLEND_SHADER, WARP_BLEND_KERNEL)
             .expect("Failed to compile warp_blend");
+        let _lanczos3_func = compile_kernel(&device, LANCZOS3_SHADER, LANCZOS3_KERNEL)
+            .expect("Failed to compile lanczos3");
+        let _neural_flow_func = compile_kernel(&device, NEURAL_FLOW_SHADER, NEURAL_FLOW_KERNEL)
+            .expect("Failed to compile neural_flow");
+        let _neural_warp_func = compile_kernel(&device, NEURAL_WARP_SHADER, NEURAL_WARP_KERNEL)
+            .expect("Failed to compile neural_warp");
 
         // Check for kernel functions
         assert_eq!(

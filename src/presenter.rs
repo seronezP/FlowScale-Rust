@@ -6,8 +6,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::{NSSize, NSString};
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLibrary, MTLLoadAction, MTLPixelFormat,
-    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLibrary, MTLLoadAction,
+    MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLSamplerAddressMode,
     MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState, MTLStoreAction, MTLTexture,
 };
@@ -22,6 +22,8 @@ use crate::shaders::{compile_library, PRESENT_SHADER};
 struct PresentUniforms {
     scale: [f32; 2],
     offset: [f32; 2],
+    split_x: f32,
+    is_generated: i32,
 }
 
 pub struct Presenter {
@@ -47,10 +49,11 @@ impl Presenter {
         layer.setDevice(Some(device));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         layer.setFramebufferOnly(true);
+        layer.setOpaque(true);
         layer.setDisplaySyncEnabled(true);
+        layer.setContentsScale(window.scale_factor());
         layer.setDrawableSize(NSSize::new(w as f64, h as f64));
 
-        // Bind CAMetalLayer to the winit window's NSView
         let handle = window
             .window_handle()
             .map_err(|e| format!("Failed to get window handle: {:?}", e))?;
@@ -66,7 +69,6 @@ impl Presenter {
             _ => return Err("Expected AppKit window handle on macOS".to_string()),
         }
 
-        // Compile the output vertex and fragment shaders
         let lib = compile_library(device, PRESENT_SHADER)?;
         let vs_name = NSString::from_str("present_vs");
         let fs_name = NSString::from_str("present_fs");
@@ -109,15 +111,21 @@ impl Presenter {
         })
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) {
+    pub fn resize(&mut self, width: u32, height: u32, scale_factor: f64) {
         self.drawable_w = width.max(1);
         self.drawable_h = height.max(1);
+        self.layer.setContentsScale(scale_factor);
         self.layer
             .setDrawableSize(NSSize::new(self.drawable_w as f64, self.drawable_h as f64));
     }
 
-    /// Outputs the texture to the screen with aspect ratio preservation (aspect-fit)
-    pub fn present(&self, tex: &ProtocolObject<dyn MTLTexture>) {
+    pub fn present(
+        &self,
+        tex: &ProtocolObject<dyn MTLTexture>,
+        orig_tex: &ProtocolObject<dyn MTLTexture>,
+        split_x: f32,
+        is_generated: bool,
+    ) {
         let Some(drawable) = self.layer.nextDrawable() else {
             return;
         };
@@ -137,6 +145,8 @@ impl Presenter {
         let uniforms = PresentUniforms {
             scale: [scale_x, scale_y],
             offset: [(1.0 - scale_x) * 0.5, (1.0 - scale_y) * 0.5],
+            split_x,
+            is_generated: i32::from(is_generated),
         };
 
         let rpd = MTLRenderPassDescriptor::new();
@@ -158,6 +168,7 @@ impl Presenter {
         enc.setRenderPipelineState(&self.pso);
         unsafe {
             enc.setFragmentTexture_atIndex(Some(tex), 0);
+            enc.setFragmentTexture_atIndex(Some(orig_tex), 1);
             enc.setFragmentSamplerState_atIndex(Some(&self.sam_linear), 0);
             let ptr = NonNull::new_unchecked(&uniforms as *const PresentUniforms as *mut c_void);
             enc.setFragmentBytes_length_atIndex(ptr, std::mem::size_of::<PresentUniforms>(), 0);

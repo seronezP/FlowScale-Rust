@@ -1,5 +1,7 @@
 pub mod capture;
 pub mod framegen;
+pub mod neural;
+pub mod overlay;
 pub mod pacer;
 pub mod presenter;
 pub mod settings;
@@ -8,15 +10,17 @@ pub mod shaders;
 use std::time::Instant;
 
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Window, WindowId, WindowLevel};
 
 use crate::capture::ScreenCapture;
 use crate::framegen::FrameGen;
+use crate::overlay::{set_native_overlay, snap_to_sc_rect, update_hud_text};
 use crate::pacer::{PacerMath, TickKind};
 use crate::presenter::Presenter;
 use crate::settings::{FgMode, FgQuality, Settings};
@@ -26,17 +30,23 @@ struct DebugStats {
     captured_frames: u32,
     presented_real: u32,
     presented_gen: u32,
-    target_label: String,
+    last_in_fps: f32,
+    last_out_fps: f32,
+    last_gen_fps: f32,
+    mode_factor: i32,
 }
 
 impl DebugStats {
-    fn new(target_label: String) -> Self {
+    fn new() -> Self {
         Self {
             last_update: Instant::now(),
             captured_frames: 0,
             presented_real: 0,
             presented_gen: 0,
-            target_label,
+            last_in_fps: 0.0,
+            last_out_fps: 0.0,
+            last_gen_fps: 0.0,
+            mode_factor: 1,
         }
     }
 }
@@ -50,7 +60,12 @@ struct FlowScaleApp {
     framegen: Option<FrameGen>,
     pacer: PacerMath,
     start_time: Instant,
-    stats: Option<DebugStats>,
+    stats: DebugStats,
+    overlay_mode: bool,
+    split_screen: bool,
+    cap_30fps: bool,
+    last_capture_time: f64,
+    last_bounds_sync: Instant,
 }
 
 impl FlowScaleApp {
@@ -66,13 +81,45 @@ impl FlowScaleApp {
             framegen: None,
             pacer: PacerMath::new(clamp_max, factor),
             start_time: Instant::now(),
-            stats: None,
+            stats: DebugStats::new(),
+            overlay_mode: false,
+            split_screen: false,
+            cap_30fps: false,
+            last_capture_time: 0.0,
+            last_bounds_sync: Instant::now(),
         }
     }
 
     fn rebuild_pacer(&mut self) {
         let clamp_max = if self.settings.predictive { 1.04 } else { 1.0 };
         self.pacer = PacerMath::new(clamp_max, self.settings.fg_mode.factor());
+    }
+
+    fn toggle_overlay_mode(&mut self) {
+        let (Some(win), Some(cap)) = (&self.window, &self.capture) else {
+            return;
+        };
+        self.overlay_mode = !self.overlay_mode;
+
+        if self.overlay_mode {
+            let (x, y, w, h) = cap.target_bounds();
+            win.set_decorations(false);
+            win.set_window_level(WindowLevel::AlwaysOnTop);
+            win.set_outer_position(LogicalPosition::new(x, y));
+            let _ = win.request_inner_size(LogicalSize::new(w, h));
+            set_native_overlay(win, true);
+            snap_to_sc_rect(win, x, y, w, h);
+            println!(
+                "Overlay Mode ON: snapping borderless topmost click-through overlay to ({:.0}, {:.0}) {}x{}",
+                x, y, w, h
+            );
+            println!("Press Ctrl+C in terminal to stop overlay mode.");
+        } else {
+            set_native_overlay(win, false);
+            win.set_decorations(true);
+            win.set_window_level(WindowLevel::Normal);
+            println!("Overlay Mode OFF: restored standard window.");
+        }
     }
 }
 
@@ -84,11 +131,18 @@ impl ApplicationHandler for FlowScaleApp {
 
         let windows = ScreenCapture::list_windows().expect("Failed to list macOS windows");
 
-        println!("=== Available windows for capture ===");
+        println!("=== Available Windows ===");
         for (i, (_, info)) in windows.iter().enumerate() {
             println!(
-                "[{}] ID={} | {} — '{}' ({}x{})",
-                i, info.window_id, info.app_name, info.title, info.width, info.height
+                "[{}] ID={} | {} — '{}' ({}x{} at {:.0},{:.0})",
+                i,
+                info.window_id,
+                info.app_name,
+                info.title,
+                info.width,
+                info.height,
+                info.x,
+                info.y
             );
         }
 
@@ -110,25 +164,24 @@ impl ApplicationHandler for FlowScaleApp {
                     true
                 }
             })
-            .expect(
-                "No suitable window found (open a browser/game or specify a name via argument)",
-            );
-
+            .expect("No suitable target window found");
         let label = format!("{} — {}", target_info.app_name, target_info.title);
         println!(
-            "Captured window: {} ({}x{})",
+            "Capturing: {} ({}x{}) | Hotkeys: [F: Overlay, Space: Mode, Q: Quality, V: Split, C: 30fps Cap]",
             label, target_info.width, target_info.height
         );
 
         let attrs = Window::default_attributes()
-            .with_title(format!(
-                "FlowScale-macOS | {} | [Space: Mode, Q: Quality]",
-                label
-            ))
-            .with_inner_size(LogicalSize::new(target_info.width, target_info.height));
+            .with_title(format!("FlowScale-macOS | {}", label))
+            .with_inner_size(LogicalSize::new(target_info.width, target_info.height))
+            .with_decorations(!self.overlay_mode);
         let window = event_loop
             .create_window(attrs)
             .expect("Failed to create window");
+
+        let scale = window.scale_factor();
+        let pixel_w = (target_info.width as f64 * scale).round() as u32;
+        let pixel_h = (target_info.height as f64 * scale).round() as u32;
 
         let device = MTLCreateSystemDefaultDevice().expect("No Metal device");
         let queue = device.newCommandQueue().expect("No Metal command queue");
@@ -138,28 +191,21 @@ impl ApplicationHandler for FlowScaleApp {
         let framegen = FrameGen::new(
             device.clone(),
             queue,
-            target_info.width,
-            target_info.height,
+            pixel_w,
+            pixel_h,
             self.settings.fg_quality,
             self.settings.artifact_suppression,
         )
         .expect("Failed to init FrameGen");
 
-        let capture = ScreenCapture::start(
-            device,
-            &target_win,
-            target_info.width,
-            target_info.height,
-            60,
-        )
-        .expect("Failed to start ScreenCaptureKit");
+        let capture = ScreenCapture::start(device, target_win, pixel_w, pixel_h, 60)
+            .expect("Failed to start ScreenCaptureKit");
 
         window.request_redraw();
         self.window = Some(window);
         self.presenter = Some(presenter);
         self.framegen = Some(framegen);
         self.capture = Some(capture);
-        self.stats = Some(DebugStats::new(label));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -168,14 +214,27 @@ impl ApplicationHandler for FlowScaleApp {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 match event.logical_key {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
+                    Key::Character(ref c) if c.eq_ignore_ascii_case("f") => {
+                        self.toggle_overlay_mode();
+                    }
+                    Key::Character(ref c) if c.eq_ignore_ascii_case("v") => {
+                        self.split_screen = !self.split_screen;
+                    }
+                    Key::Character(ref c) if c.eq_ignore_ascii_case("c") => {
+                        self.cap_30fps = !self.cap_30fps;
+                        self.rebuild_pacer();
+                    }
                     Key::Named(NamedKey::Space) => {
                         self.settings.fg_mode = match self.settings.fg_mode {
                             FgMode::Off => FgMode::X2,
                             FgMode::X2 => FgMode::X3,
                             FgMode::X3 => FgMode::X4,
-                            FgMode::X4 => FgMode::Off,
+                            FgMode::X4 => FgMode::Neural,
+                            FgMode::Neural => FgMode::Classic,
+                            FgMode::Classic => FgMode::Off,
                         };
                         self.rebuild_pacer();
+                        self.stats.mode_factor = self.settings.fg_mode.factor() as i32;
                     }
                     Key::Character(ref c) if c.eq_ignore_ascii_case("q") => {
                         self.settings.fg_quality = match self.settings.fg_quality {
@@ -194,69 +253,92 @@ impl ApplicationHandler for FlowScaleApp {
                 }
             }
             WindowEvent::Resized(size) => {
-                if let Some(presenter) = &mut self.presenter {
-                    presenter.resize(size.width, size.height);
+                if let (Some(presenter), Some(win)) = (&mut self.presenter, &self.window) {
+                    presenter.resize(size.width, size.height, win.scale_factor());
                 }
             }
             WindowEvent::RedrawRequested => {
-                let (Some(capture), Some(fg), Some(presenter), Some(stats)) = (
-                    &self.capture,
-                    &mut self.framegen,
-                    &self.presenter,
-                    &mut self.stats,
-                ) else {
+                let (Some(capture), Some(fg), Some(presenter)) =
+                    (&self.capture, &mut self.framegen, &self.presenter)
+                else {
                     return;
                 };
 
+                if self.overlay_mode && self.last_bounds_sync.elapsed().as_millis() >= 150 {
+                    if let Some(win) = &self.window {
+                        let (x, y, w, h) = capture.target_bounds();
+                        win.set_outer_position(LogicalPosition::new(x, y));
+                        let _ = win.request_inner_size(LogicalSize::new(w, h));
+                    }
+                    self.last_bounds_sync = Instant::now();
+                }
+
                 if let Some(frame) = capture.take_latest() {
-                    fg.on_new_real_frame(&frame.texture);
-                    self.pacer.on_source_frame(frame.timestamp);
-                    stats.captured_frames += 1;
+                    let accept =
+                        !self.cap_30fps || (frame.timestamp - self.last_capture_time >= 0.031);
+                    if accept {
+                        self.last_capture_time = frame.timestamp;
+                        fg.on_new_real_frame(&frame.texture);
+                        self.pacer.on_source_frame(frame.timestamp);
+                        self.stats.captured_frames += 1;
+                    }
                 }
 
                 let now = self.start_time.elapsed().as_secs_f64();
+                let split_x = if self.split_screen { 0.5 } else { 0.0 };
                 let decision = self.pacer.tick(now);
+
                 match decision.kind {
                     TickKind::Real => {
                         if let Some(tex) = fg.previous_frame() {
-                            presenter.present(tex);
-                            stats.presented_real += 1;
+                            presenter.present(tex, tex, split_x, false);
+                            self.stats.presented_real += 1;
                         }
                     }
                     TickKind::Current => {
                         if let Some(tex) = fg.current_frame() {
-                            presenter.present(tex);
-                            stats.presented_real += 1;
+                            presenter.present(tex, tex, split_x, false);
+                            self.stats.presented_real += 1;
                         }
                     }
                     TickKind::Generated => {
                         let tex = fg.generate(decision.t);
-                        presenter.present(tex);
-                        stats.presented_gen += 1;
+                        presenter.present(tex, tex, split_x, true);
+                        self.stats.presented_gen += 1;
                     }
-                    TickKind::Skip => {}
+                    TickKind::Skip => { std::thread::sleep(std::time::Duration::from_millis(1)); }
                 }
 
-                let elapsed = stats.last_update.elapsed().as_secs_f64();
+                let elapsed = self.stats.last_update.elapsed().as_secs_f64();
                 if elapsed >= 0.5 {
-                    let cap_fps = stats.captured_frames as f64 / elapsed;
-                    let total_out = (stats.presented_real + stats.presented_gen) as f64 / elapsed;
-                    let gen_fps = stats.presented_gen as f64 / elapsed;
+                    let cap_fps = self.stats.captured_frames as f64 / elapsed;
+                    let total_out =
+                        (self.stats.presented_real + self.stats.presented_gen) as f64 / elapsed;
+                    let gen_fps = self.stats.presented_gen as f64 / elapsed;
+
                     if let Some(win) = &self.window {
-                        win.set_title(&format!(
-                            "FlowScale [{} | {}] | In: {:.1} FPS -> Out: {:.1} FPS (Gen: +{:.1}) | {}",
+                        let cap_tag = if self.cap_30fps { "30cap" } else { "uncap" };
+                        let split_tag = if self.split_screen { " | SPLIT" } else { "" };
+                        let hud_str = format!(
+                            "FlowScale [{} | {} | {}{}] In: {:.1} -> Out: {:.1} FPS (Gen: +{:.1})",
                             self.settings.fg_mode.name(),
                             self.settings.fg_quality.name(),
+                            cap_tag,
+                            split_tag,
                             cap_fps,
                             total_out,
                             gen_fps,
-                            stats.target_label
-                        ));
+                        );
+                        win.set_title(&hud_str);
+                        if self.overlay_mode {
+                            overlay::update_hud_text(win, &hud_str);
+                        }
                     }
-                    stats.captured_frames = 0;
-                    stats.presented_real = 0;
-                    stats.presented_gen = 0;
-                    stats.last_update = Instant::now();
+
+                    self.stats.captured_frames = 0;
+                    self.stats.presented_real = 0;
+                    self.stats.presented_gen = 0;
+                    self.stats.last_update = Instant::now();
                 }
 
                 if let Some(win) = &self.window {

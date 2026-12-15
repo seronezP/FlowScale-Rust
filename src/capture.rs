@@ -17,7 +17,6 @@ use objc2_screen_capture_kit::{
 };
 
 extern "C" {
-    // Get Rule: returns an unretained pointer to IOSurfaceRef
     fn CVPixelBufferGetIOSurface(pixel_buffer: &CVImageBuffer) -> *mut IOSurfaceRef;
     fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
@@ -33,6 +32,8 @@ pub struct WindowInfo {
     pub window_id: u32,
     pub title: String,
     pub app_name: String,
+    pub x: f64,
+    pub y: f64,
     pub width: u32,
     pub height: u32,
 }
@@ -70,7 +71,6 @@ define_class!(
                 return;
             }
 
-            // Retain the IOSurface during MTLTexture creation, then release it
             unsafe { CFRetain(raw_surface as *const c_void) };
             let io_surface = unsafe { &*raw_surface };
 
@@ -129,6 +129,7 @@ impl CaptureDelegate {
 
 pub struct ScreenCapture {
     stream: Retained<SCStream>,
+    target_window: Retained<SCWindow>,
     _delegate: Retained<CaptureDelegate>,
     latest: Arc<Mutex<Option<CapturedFrame>>>,
 }
@@ -164,7 +165,7 @@ impl ScreenCapture {
             let frame = unsafe { win.frame() };
             let w = frame.size.width as u32;
             let h = frame.size.height as u32;
-            if w < 200 || h < 200 {
+            if w < 300 || h < 300 {
                 continue;
             }
             let window_id = unsafe { win.windowID() };
@@ -182,7 +183,7 @@ impl ScreenCapture {
                     | "Control Center"
                     | "SystemUIServer"
                     | "Notification Center"
-                    | "Desktop"
+                    | "Обои"
                     | "Wallpaper"
                     | ""
             ) || title.is_empty()
@@ -196,6 +197,8 @@ impl ScreenCapture {
                     window_id,
                     title,
                     app_name,
+                    x: frame.origin.x,
+                    y: frame.origin.y,
                     width: w,
                     height: h,
                 },
@@ -206,18 +209,18 @@ impl ScreenCapture {
 
     pub fn start(
         device: Retained<ProtocolObject<dyn MTLDevice>>,
-        window: &SCWindow,
-        width: u32,
-        height: u32,
+        window: Retained<SCWindow>,
+        pixel_width: u32,
+        pixel_height: u32,
         target_fps: u32,
     ) -> Result<Self, String> {
         let filter = unsafe {
-            SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), window)
+            SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
         };
         let config = unsafe { SCStreamConfiguration::new() };
         unsafe {
-            config.setWidth(width as usize);
-            config.setHeight(height as usize);
+            config.setWidth(pixel_width as usize);
+            config.setHeight(pixel_height as usize);
             config.setPixelFormat(0x42475241); // 'BGRA'
             config.setQueueDepth(3);
             config.setShowsCursor(false);
@@ -272,6 +275,7 @@ impl ScreenCapture {
 
         Ok(Self {
             stream,
+            target_window: window,
             _delegate: delegate,
             latest,
         })
@@ -279,6 +283,17 @@ impl ScreenCapture {
 
     pub fn take_latest(&self) -> Option<CapturedFrame> {
         self.latest.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Returns current logical (x, y, width, height) of the captured window on screen
+    pub fn target_bounds(&self) -> (f64, f64, f64, f64) {
+        let frame = unsafe { self.target_window.frame() };
+        (
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        )
     }
 }
 

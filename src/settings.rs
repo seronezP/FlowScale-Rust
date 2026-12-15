@@ -6,6 +6,8 @@ pub enum FgMode {
     X2,
     X3,
     X4,
+    Neural,
+    Classic,
 }
 
 impl FgMode {
@@ -15,6 +17,8 @@ impl FgMode {
             FgMode::X2 => 2,
             FgMode::X3 => 3,
             FgMode::X4 => 4,
+            FgMode::Neural => 2,
+            FgMode::Classic => 3,
         }
     }
 
@@ -24,6 +28,8 @@ impl FgMode {
             FgMode::X2 => "x2",
             FgMode::X3 => "x3",
             FgMode::X4 => "x4",
+            FgMode::Neural => "[NEURAL]",
+            FgMode::Classic => "[CLASSIC]",
         }
     }
 }
