@@ -17,7 +17,7 @@ use objc2_screen_capture_kit::{
 };
 
 extern "C" {
-    // Get Rule: возвращает незаретейненный указатель на IOSurfaceRef
+    // Get Rule: returns an unretained pointer to IOSurfaceRef
     fn CVPixelBufferGetIOSurface(pixel_buffer: &CVImageBuffer) -> *mut IOSurfaceRef;
     fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
@@ -70,7 +70,7 @@ define_class!(
                 return;
             }
 
-            // Ретейним IOSurface на время создания MTLTexture, затем отпускаем
+            // Retain the IOSurface during MTLTexture creation, then release it
             unsafe { CFRetain(raw_surface as *const c_void) };
             let io_surface = unsafe { &*raw_surface };
 
@@ -182,7 +182,7 @@ impl ScreenCapture {
                     | "Control Center"
                     | "SystemUIServer"
                     | "Notification Center"
-                    | "Обои"
+                    | "Desktop"
                     | "Wallpaper"
                     | ""
             ) || title.is_empty()

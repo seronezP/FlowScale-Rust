@@ -84,7 +84,7 @@ impl ApplicationHandler for FlowScaleApp {
 
         let windows = ScreenCapture::list_windows().expect("Failed to list macOS windows");
 
-        println!("=== Доступные окна для захвата ===");
+        println!("=== Available windows for capture ===");
         for (i, (_, info)) in windows.iter().enumerate() {
             println!(
                 "[{}] ID={} | {} — '{}' ({}x{})",
@@ -111,12 +111,12 @@ impl ApplicationHandler for FlowScaleApp {
                 }
             })
             .expect(
-                "Не найдено подходящее окно (откройте браузер/игру или укажите имя в аргументе)",
+                "No suitable window found (open a browser/game or specify a name via argument)",
             );
 
         let label = format!("{} — {}", target_info.app_name, target_info.title);
         println!(
-            "Захват окна: {} ({}x{})",
+            "Captured window: {} ({}x{})",
             label, target_info.width, target_info.height
         );
 

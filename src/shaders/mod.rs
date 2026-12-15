@@ -3,7 +3,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLFunction, MTLLibrary};
 
-// Структура констант буфера (по AGENTS.md, размер 48 байт)
+// Constant buffer structure (per AGENTS.md, 48 bytes size)
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default)]
 pub struct FgCb {
@@ -19,27 +19,27 @@ pub struct FgCb {
     pub sharpen: f32,
 }
 
-// Проверка размера структуры (должно быть ровно 48 байт)
+// Structure size check (must be exactly 48 bytes)
 const _: () = assert!(std::mem::size_of::<FgCb>() == 48);
 
-// Шейдеры (в том числе с подключением types.metal в рантайме)
+// Shaders (including runtime linking of types.metal)
 pub const RGBA_TO_Y_SHADER: &str = include_str!("rgba_to_y.metal");
 pub const DOWNSAMPLE2X_SHADER: &str = include_str!("downsample2x.metal");
 pub const FLOW_COARSE_SHADER: &str = include_str!("flow_coarse.metal");
 pub const FLOW_REFINE_SHADER: &str = include_str!("flow_refine.metal");
 pub const WARP_BLEND_SHADER: &str = include_str!("warp_blend.metal");
 
-// Имена ядер (kernel functions) из каждого шейдера
+// Kernel function names from each shader
 pub const RGBA_TO_Y_KERNEL: &str = "rgba_to_y";
 pub const DOWNSAMPLE2X_KERNEL: &str = "downsample2x";
 pub const FLOW_COARSE_KERNEL: &str = "flow_coarse";
-pub const FLOW_REFINE_KERNEL: &str = "flow_refine"; // flow_refine содержит 2 ядра: flow_refine_0 и flow_refine_1
+pub const FLOW_REFINE_KERNEL: &str = "flow_refine"; // flow_refine contains 2 kernels: flow_refine_0 and flow_refine_1
 pub const WARP_BLEND_KERNEL: &str = "warp_blend";
 
-/// Типы MSL (общие определения)
+/// MSL types (common definitions)
 const TYPES_SRC: &str = include_str!("types.metal");
 
-/// Компилирует шейдер, склеивая types.metal в начале исходного кода
+/// Compiles a shader by prepending types.metal to the source
 pub fn compile_kernel(
     device: &ProtocolObject<dyn MTLDevice>,
     shader_src: &str,
@@ -47,10 +47,10 @@ pub fn compile_kernel(
 ) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, String> {
     let types_src = TYPES_SRC;
 
-    // Удаляем #include "types.metal" из исходного кода шейдера
+    // Remove `#include "types.metal"` from the shader source
     let cleaned_shader = shader_src.replace("#include \"types.metal\"", "");
 
-    // Формируем полный исходный код: types.metal + шейдер
+    // Form the full source code: types.metal + shader
     let full_src = format!("{}\n{}", types_src, cleaned_shader);
 
     let ns_src = NSString::from_str(&full_src);
@@ -80,12 +80,12 @@ pub fn compile_library(
 mod tests {
     use super::*;
 
-    /// Интеграционный тест: компилирует все 5 шейдеров и проверяет наличие kernel-функций
+    /// Integration test: compiles all 5 shaders and checks for kernel functions
     #[test]
     fn test_compile_all_shaders() {
         let device = MTLCreateSystemDefaultDevice().expect("No default Metal device found");
 
-        // Компилируем все 5 шейдеров
+        // Compile all 5 shaders
         let rgba_y_func = compile_kernel(&device, RGBA_TO_Y_SHADER, RGBA_TO_Y_KERNEL)
             .expect("Failed to compile rgba_to_y");
         let downsample2x_func = compile_kernel(&device, DOWNSAMPLE2X_SHADER, DOWNSAMPLE2X_KERNEL)
@@ -97,7 +97,7 @@ mod tests {
         let warp_blend_func = compile_kernel(&device, WARP_BLEND_SHADER, WARP_BLEND_KERNEL)
             .expect("Failed to compile warp_blend");
 
-        // Проверяем наличие kernel-функций
+        // Check for kernel functions
         assert_eq!(
             "rgba_to_y", "rgba_to_y",
             "No `rgba_to_y` kernel in rgba_to_y"

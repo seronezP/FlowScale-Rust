@@ -11,7 +11,7 @@ struct VertexOut {
     float2 uv;
 };
 
-// Полноэкранный треугольник без vertex buffer (3 вершины покрывают весь экран)
+// Fullscreen triangle without vertex buffer (3 vertices cover the entire screen)
 vertex VertexOut present_vs(uint vid [[vertex_id]]) {
     float2 pos = float2((vid << 1) & 2, vid & 2);
     VertexOut out;
@@ -26,7 +26,7 @@ fragment float4 present_fs(
     sampler samLinear                  [[sampler(0)]],
     constant PresentUniforms& u        [[buffer(0)]])
 {
-    // Переводим экранные UV [0..1] в координаты текстуры с учетом черных полос (aspect-fit)
+    // Convert screen UV [0..1] to texture coordinates accounting for black bars (aspect-fit)
     float2 uv = (in.uv - u.offset) / u.scale;
     if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
         return float4(0.0f, 0.0f, 0.0f, 1.0f);

@@ -9,7 +9,7 @@ pub enum TickKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TickDecision {
     pub kind: TickKind,
-    /// Позиция интерполяции [0.0, 1.0] или ограниченная экстраполяция > 1.0
+    /// Interpolation position [0.0, 1.0] or limited extrapolation > 1.0
     pub t: f64,
 }
 
@@ -242,7 +242,7 @@ impl PacerMath {
     }
 }
 
-/// Эталонная математика оптического потока для валидации констант и формул
+/// Reference optical flow math for validating constants and formulas
 pub mod flow_math {
     pub fn parabola_sub_pixel(s1: f32, s0: f32, s2: f32) -> f32 {
         let denom = s1 - 2.0 * s0 + s2;
@@ -264,25 +264,25 @@ mod tests {
     #[test]
     fn test_pacer_x2_cadence() {
         let mut pacer = PacerMath::new(1.0, 2);
-        // Первый кадр: пара еще не набрана -> Skip
+        // First frame: pair not yet assembled -> Skip
         pacer.on_source_frame(0.0);
         assert_eq!(pacer.tick(0.0).kind, TickKind::Skip);
 
-        // Второй кадр через 16.67 мс (60 FPS -> 120 FPS)
+        // Second frame after 16.67 ms (60 FPS -> 120 FPS)
         let dt = 1.0 / 60.0;
         pacer.on_source_frame(dt);
 
-        // Начало сегмента: показываем левый реальный кадр (t = 0.0)
+        // Start of segment: show left real frame (t = 0.0)
         let d0 = pacer.tick(dt);
         assert_eq!(d0.kind, TickKind::Real);
         assert!((d0.t - 0.0).abs() < 1e-6);
 
-        // Середина сегмента: генерируем промежуточный кадр (t = 0.5)
+        // Middle of segment: generate intermediate frame (t = 0.5)
         let d1 = pacer.tick(dt + dt * 0.5);
         assert_eq!(d1.kind, TickKind::Generated);
         assert!((d1.t - 0.5).abs() < 1e-6);
 
-        // Конец сегмента: показываем правый реальный кадр (t = 1.0)
+        // End of segment: show right real frame (t = 1.0)
         let d2 = pacer.tick(dt + dt);
         assert_eq!(d2.kind, TickKind::Current);
         assert!((d2.t - 1.0).abs() < 1e-6);
@@ -290,9 +290,9 @@ mod tests {
 
     #[test]
     fn test_parabola_subpixel() {
-        // Симметричный минимум в центре -> смещение 0.0
+        // Symmetric minimum at center -> offset 0.0
         assert!((flow_math::parabola_sub_pixel(2.0, 1.0, 2.0) - 0.0).abs() < 1e-6);
-        // Минимум смещен влево
+        // Minimum shifted left
         let sub = flow_math::parabola_sub_pixel(1.2, 1.0, 2.0);
         assert!(sub < 0.0 && sub >= -0.5);
     }

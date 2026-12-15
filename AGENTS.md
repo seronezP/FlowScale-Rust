@@ -1,31 +1,35 @@
-# Проект: FlowScale-macOS (Rust + objc2-metal + ScreenCaptureKit)
+# Project: FlowScale-macOS (Rust + objc2-metal + ScreenCaptureKit)
 
-## ЖЕСТКИЕ ПРАВИЛА ЭКОНОМИИ КОНТЕКСТА (24K LIMIT)
-1. **КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО** запускать `find`, `glob` или сканировать дерево директорий `reference_cpp/`! Читай **ТОЛЬКО** те конкретные пути файлов, которые явно указаны в запросе пользователя.
-2. Папка `reference_cpp/` — **строго READ-ONLY** (не изменять, не создавать и не удалять файлы внутри).
-3. Выполняй **строго по одному модулю за сессию**. После изменений всегда запускай `cargo check` или `cargo test`.
+## Strict Context-Saving Rules (24K Token Limit)
+1. **DO NOT** run `find`, `glob`, or scan directories! Read **ONLY** the explicit file paths listed in the prompt.
+2. Folder `reference_cpp/` is **strictly READ-ONLY** — never modify, create, or delete any files inside it.
+3. Work on **strictly one file or small batch per session**. Always run `cargo check` or `cargo test` after edits.
 
-## Технологический стек
-- **Графика / Compute:** ТОЛЬКО `objc2-metal`, `objc2-quartz-core` (`CAMetalLayer`), `objc2-foundation`.
-- **Захват экрана:** ТОЛЬКО `objc2-screen-capture-kit` (`SCStream`, `SCContentFilter`), `objc2-core-media`, `objc2-core-video`, `objc2-io-surface`.
-- **Окна:** `winit` + `raw-window-handle`.
-- **ЗАПРЕЩЕНО:** Устаревшие крейты `metal`, `cocoa`, `core-foundation`, `screencapturekit`.
+## Tech Stack
+- **Graphics & Compute:** ONLY `objc2-metal`, `objc2-quartz-core` (`CAMetalLayer`), `objc2-foundation`.
+- **Screen Capture:** ONLY `objc2-screen-capture-kit` (`SCStream`, `SCContentFilter`), `objc2-core-media`, `objc2-core-video`, `objc2-io-surface`.
+- **Windowing:** `winit` + `raw-window-handle`.
+- **FORBIDDEN:** Legacy crates `metal`, `cocoa`, `core-foundation`, `screencapturekit`.
 
-## Правила работы с `objc2` и буферами
-1. Используй `objc2::rc::Retained` и `objc2::runtime::ProtocolObject` (например, `Retained<ProtocolObject<dyn MTLDevice>>`).
-2. Если `cargo check` ругается на сигнатуру метода в `objc2-*`, ищи реальное определение через `grep` строго в `~/.cargo/registry/src/`, а не в папке проекта.
-3. Структура `FgCb` (`#[repr(C)]`, 48 байт) уже описана в `src/shaders/mod.rs` — переиспользуй её, не дублируй.
+## `objc2` & Buffer Rules
+1. Use `objc2::rc::Retained` and `objc2::runtime::ProtocolObject` (e.g., `Retained<ProtocolObject<dyn MTLDevice>>`).
+2. If `cargo check` reports a missing method signature in `objc2-*`, search via `grep` strictly inside `~/.cargo/registry/src/`.
+3. Constant buffer `FgCb` (`#[repr(C)]`, 48 bytes) is defined in `src/shaders/mod.rs` — reuse it everywhere.
 
-## Карта эталонного проекта `reference_cpp/` (точные пути)
-- **Шейдеры (УЖЕ ГОТОВЫ в `src/shaders/*.metal` и проходят `cargo test`):** `reference_cpp/src/framegen/shaders/`
-- **Настройки:** `reference_cpp/src/core/Settings.h`, `reference_cpp/src/core/Settings.cpp`, `reference_cpp/src/core/Profile.h`, `reference_cpp/src/core/Profile.cpp`
-- **Математика и Pacer:** `reference_cpp/src/core/FlowMath.h`, `reference_cpp/src/core/PacerMath.h`, `reference_cpp/tests/math_tests.cpp`
-- **Пайплайн FrameGen:** `reference_cpp/src/framegen/FrameGen.h`, `reference_cpp/src/framegen/FrameGen.cpp`
-- **Главный цикл и статистика:** `reference_cpp/src/core/Engine.h`, `reference_cpp/src/core/Engine.cpp`, `reference_cpp/src/core/Stats.h`, `reference_cpp/src/core/Stats.cpp`
+## Project Map
+- `src/shaders/` — MSL compute & presentation shaders (`types.metal`, `rgba_to_y.metal`, `downsample2x.metal`, `flow_coarse.metal`, `flow_refine.metal`, `warp_blend.metal`, `present.metal`, `mod.rs`)
+- `src/settings.rs` — User settings (`FgMode`, `FgQuality`, `PresentMode`, JSON persistence)
+- `src/pacer.rs` — Source/display frame pacing state machine & optical-flow reference math + unit tests
+- `src/framegen.rs` — Metal compute pipeline (`YChain`, coarse-to-fine optical flow, occlusion-aware warp & blend)
+- `src/presenter.rs` — `CAMetalLayer` binding & aspect-preserving bilinear presentation
+- `src/capture.rs` — `ScreenCaptureKit` window enumeration & zero-copy `IOSurface` -> `MTLTexture` capture
+- `src/main.rs` — `winit` event loop, live telemetry & hotkeys
 
-## Статус миграции
-- [x] **Этап 1:** Все 5 шейдеров MSL (`src/shaders/*.metal`) + `FgCb` + тест компиляции на GPU M1 (`cargo test` проходит).
-- [ ] **Этап 2:** Портирование `src/settings.rs` и `src/pacer.rs` + юнит-тесты из `math_tests.cpp`.
-- [ ] **Этап 3:** Metal compute-пайплайн в `src/framegen.rs` (`objc2-metal`).
-- [ ] **Этап 4:** Окно `winit` + `CAMetalLayer` + билинейный вывод в `src/presenter.rs`.
-- [ ] **Этап 5:** Захват окон через `objc2-screen-capture-kit` (`src/capture.rs`) + сборка в `src/main.rs`.
+## Roadmap
+- [x] **Stage 1:** All 5 MSL optical-flow shaders + `FgCb` + GPU compilation test (`cargo test`).
+- [x] **Stage 2:** `src/settings.rs` & `src/pacer.rs` + math unit tests.
+- [x] **Stage 3:** Metal compute pipeline in `src/framegen.rs`.
+- [x] **Stage 4:** `winit` + `CAMetalLayer` presentation in `src/presenter.rs`.
+- [x] **Stage 5:** `ScreenCaptureKit` zero-copy capture in `src/capture.rs` & live pipeline in `src/main.rs`.
+- [ ] **Stage 6:** Full English localization of comments/logs + `README.md`.
+- [ ] **Stage 7:** Native Borderless Topmost Overlay mode (`F`), Retina 2x scaling, and Split-Screen comparison (`V`).

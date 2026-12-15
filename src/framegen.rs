@@ -187,7 +187,7 @@ impl FrameGen {
         self.clamp_frac * (self.w.min(self.h) as f32)
     }
 
-    /// Подает новый реальный кадр на GPU (копирует в b.rgba, строит пирамиду яркости и пересчитывает поток).
+    /// Submits a new real frame to the GPU (copies into b.rgba, builds the brightness pyramid, and recomputes flow).
     pub fn on_new_real_frame(&mut self, src_rgba: &ProtocolObject<dyn MTLTexture>) {
         self.has_output = false;
         if self.has_cur {
@@ -200,7 +200,7 @@ impl FrameGen {
             .commandBuffer()
             .expect("Failed to create MTLCommandBuffer");
 
-        // 1. Копируем входящую текстуру в b.rgba через BlitCommandEncoder
+        // 1. Copy the incoming texture into b.rgba via BlitCommandEncoder
         {
             let blit = cmd
                 .blitCommandEncoder()
@@ -227,7 +227,7 @@ impl FrameGen {
             blit.endEncoding();
         }
 
-        // 2. Вычисляем пирамиду яркости (rgba -> half -> quart) и при наличии пары — оптический поток
+        // 2. Compute the brightness pyramid (rgba -> half -> quart) and, if a pair exists, optical flow
         {
             let enc = cmd
                 .computeCommandEncoder()
@@ -292,7 +292,7 @@ impl FrameGen {
                     self.gh,
                 );
 
-                // Refine flow (или копируем flow_a в flow_b на пресете Performance)
+                // Refine flow (or copy flow_a into flow_b on the Performance preset)
                 if self.use_refine {
                     dispatch_2d(
                         &enc,
@@ -313,7 +313,7 @@ impl FrameGen {
 
             enc.endEncoding();
 
-            // Если refine отключен (пресет Performance), копируем flow_a -> flow_b через blit
+            // If refine is disabled (Performance preset), copy flow_a -> flow_b via blit
             if self.has_prev && !self.use_refine {
                 let blit = cmd.blitCommandEncoder().unwrap();
                 let origin = MTLOrigin { x: 0, y: 0, z: 0 };
@@ -343,7 +343,7 @@ impl FrameGen {
         self.has_cur = true;
     }
 
-    /// Синтезирует промежуточный кадр в позиции t [0.0..1.04] и возвращает выходную текстуру `out`
+    /// Synthesizes an intermediate frame at position t [0.0..1.04] and returns the output texture `out`
     pub fn generate(&mut self, t: f64) -> &ProtocolObject<dyn MTLTexture> {
         if !self.ready() {
             return &self.b.rgba;

@@ -44,7 +44,7 @@ impl FgQuality {
         }
     }
 
-    /// Возвращает (coarse_r, refine_r, grid_step, use_refine) из таблицы пресетов
+    /// Returns (coarse_r, refine_r, grid_step, use_refine) from the preset table
     pub fn params(self) -> (i32, i32, i32, bool) {
         match self {
             FgQuality::Performance => (6, 0, 16, false),
@@ -69,7 +69,7 @@ pub struct Settings {
     pub artifact_suppression: f32,
     pub show_hud: bool,
     pub fps_cap: i32,
-    /// На macOS храним CGWindowID целевого окна вместо Windows HWND
+    /// On macOS we store the target window's CGWindowID instead of Windows HWND
     pub target_window_id: Option<u32>,
     pub target_title: String,
     pub target_app_name: String,

@@ -50,7 +50,7 @@ impl Presenter {
         layer.setDisplaySyncEnabled(true);
         layer.setDrawableSize(NSSize::new(w as f64, h as f64));
 
-        // Привязываем CAMetalLayer к NSView окна winit
+        // Bind CAMetalLayer to the winit window's NSView
         let handle = window
             .window_handle()
             .map_err(|e| format!("Failed to get window handle: {:?}", e))?;
@@ -66,7 +66,7 @@ impl Presenter {
             _ => return Err("Expected AppKit window handle on macOS".to_string()),
         }
 
-        // Компилируем вертексный и фрагментный шейдеры вывода
+        // Compile the output vertex and fragment shaders
         let lib = compile_library(device, PRESENT_SHADER)?;
         let vs_name = NSString::from_str("present_vs");
         let fs_name = NSString::from_str("present_fs");
@@ -116,7 +116,7 @@ impl Presenter {
             .setDrawableSize(NSSize::new(self.drawable_w as f64, self.drawable_h as f64));
     }
 
-    /// Выводит текстуру на экран с сохранением пропорций (aspect-fit)
+    /// Outputs the texture to the screen with aspect ratio preservation (aspect-fit)
     pub fn present(&self, tex: &ProtocolObject<dyn MTLTexture>) {
         let Some(drawable) = self.layer.nextDrawable() else {
             return;
