@@ -1,35 +1,40 @@
-# Project: FlowScale-macOS (Rust + objc2-metal + ScreenCaptureKit)
+# AGENTS.md — FlowScale-macOS (Rust + Apple Metal)
 
-## Strict Context-Saving Rules (24K Token Limit)
-1. **DO NOT** run `find`, `glob`, or scan directories! Read **ONLY** the explicit file paths listed in the prompt.
-2. Folder `reference_cpp/` is **strictly READ-ONLY** — never modify, create, or delete any files inside it.
-3. Work on **strictly one file or small batch per session**. Always run `cargo check` or `cargo test` after edits.
+## Project Overview
+Native macOS port of FlowScale written in Rust, using **Apple Metal** compute shaders and **ScreenCaptureKit** (`IOSurface` zero-copy textures).
+- **Upstream reference:** C++ / Direct3D 11 Windows version (preserved in branch `windows-cpp`; local clone in `/reference_neural` is gitignored).
+- **Target hardware:** Apple Silicon (tested on MacBook Air M1, 60Hz display, passive cooling — keep GPU/CPU thermal footprint low).
 
-## Tech Stack
-- **Graphics & Compute:** ONLY `objc2-metal`, `objc2-quartz-core` (`CAMetalLayer`), `objc2-foundation`.
-- **Screen Capture:** ONLY `objc2-screen-capture-kit` (`SCStream`, `SCContentFilter`), `objc2-core-media`, `objc2-core-video`, `objc2-io-surface`.
-- **Windowing:** `winit` + `raw-window-handle`.
-- **FORBIDDEN:** Legacy crates `metal`, `cocoa`, `core-foundation`, `screencapturekit`.
+## Repository Layout
+- `src/main.rs` — `winit 0.30` event loop, hotkey handling, 33ms overlay bounds sync, and telemetry formatting.
+- `src/capture.rs` — `ScreenCaptureKit` (`SCStream`) zero-copy capture (`CMSampleBuffer` -> `IOSurface` -> `MTLTexture` `BGRA8Unorm`), window enumeration (`WindowInfo` with `window_id`, `owner_pid`, `app_name`, bounds).
+- `src/framegen.rs` — Frame generation orchestrator (`FrameGen`). Switches between `NeuralFlowGen` (`use_neural = true`) and classic 5-pass optical flow (`rgba_to_y`, `downsample2x`, `flow_coarse`, `flow_refine`, `warp_blend`).
+- `src/neural.rs` — Native Metal FP16 (`half4`) inference engine (`NeuralFlowGen`) for the 5-scale `FlowMaskLite` network, loading binary weights (`FSNW v3`) from `models/neural_hlsl_weights.bin`.
+- `src/pacer.rs` — Frame pacing scheduler (`PacerMath`) emitting `Real`, `Generated(t)`, `Current`, or `Skip`.
+- `src/presenter.rs` — `CAMetalLayer` presentation pipeline (`setOpaque(true)`, `setDisplaySyncEnabled(true)` for hardware VSync).
+- `src/overlay.rs` — Native AppKit/CoreGraphics integration:
+  - `set_native_overlay`: `NSStatusWindowLevel` (25) + `setIgnoresMouseEvents(true)`.
+  - `hide_from_dock`: `NSApplicationActivationPolicyAccessory` (`1`).
+  - `get_live_window_bounds` & `sync_overlay_with_target`: live `CGWindowListCopyWindowInfo` tracking + `orderOut` auto-hide when switching away from target PID.
+  - `update_hud_text`: native transparent `NSTextField` telemetry HUD in top-left corner.
+  - `start_global_hotkeys` & `drain_global_hotkeys`: listen-only `CGEventTap` for `Option + Key` (`F`, `Space`, `N`, `Q`, `V`, `Esc`).
+- `src/settings.rs` — `Settings`, `FgMode` (`Off`, `X2`, `X3`, `X4`, `Neural`, `Classic`), `FgQuality` (`Performance`, `Balanced`, `Quality`).
+- `src/shaders/` — Metal Shading Language (`.metal`) kernels (`neural_flow.metal`, `neural_warp.metal`, `lanczos3.metal`, `present.metal`, etc.).
+- `models/neural_hlsl_weights.bin` — Pre-trained `FSNW v3` weights (tracked in Git).
 
-## `objc2` & Buffer Rules
-1. Use `objc2::rc::Retained` and `objc2::runtime::ProtocolObject` (e.g., `Retained<ProtocolObject<dyn MTLDevice>>`).
-2. If `cargo check` reports a missing method signature in `objc2-*`, search via `grep` strictly inside `~/.cargo/registry/src/`.
-3. Constant buffer `FgCb` (`#[repr(C)]`, 48 bytes) is defined in `src/shaders/mod.rs` — reuse it everywhere.
+## Build & Verification Commands
+- Run all unit & GPU Metal shader/neural tests: `cargo test`
+- Check compilation fast: `cargo check`
+- Run release overlay targeting a window (e.g., Minecraft): `cargo run --release -- java`
+- Run in standard windowed mode: `cargo run --release -- java --windowed`
 
-## Project Map
-- `src/shaders/` — MSL compute & presentation shaders (`types.metal`, `rgba_to_y.metal`, `downsample2x.metal`, `flow_coarse.metal`, `flow_refine.metal`, `warp_blend.metal`, `present.metal`, `mod.rs`)
-- `src/settings.rs` — User settings (`FgMode`, `FgQuality`, `PresentMode`, JSON persistence)
-- `src/pacer.rs` — Source/display frame pacing state machine & optical-flow reference math + unit tests
-- `src/framegen.rs` — Metal compute pipeline (`YChain`, coarse-to-fine optical flow, occlusion-aware warp & blend)
-- `src/presenter.rs` — `CAMetalLayer` binding & aspect-preserving bilinear presentation
-- `src/capture.rs` — `ScreenCaptureKit` window enumeration & zero-copy `IOSurface` -> `MTLTexture` capture
-- `src/main.rs` — `winit` event loop, live telemetry & hotkeys
-
-## Roadmap
-- [x] **Stage 1:** All 5 MSL optical-flow shaders + `FgCb` + GPU compilation test (`cargo test`).
-- [x] **Stage 2:** `src/settings.rs` & `src/pacer.rs` + math unit tests.
-- [x] **Stage 3:** Metal compute pipeline in `src/framegen.rs`.
-- [x] **Stage 4:** `winit` + `CAMetalLayer` presentation in `src/presenter.rs`.
-- [x] **Stage 5:** `ScreenCaptureKit` zero-copy capture in `src/capture.rs` & live pipeline in `src/main.rs`.
-- [ ] **Stage 6:** Full English localization of comments/logs + `README.md`.
-- [ ] **Stage 7:** Native Borderless Topmost Overlay mode (`F`), Retina 2x scaling, and Split-Screen comparison (`V`).
+## Critical macOS & Metal Rules (Do Not Break)
+1. **Language:** All code, comments, logs, HUD text, and documentation must be in English.
+2. **Zero-Copy & Retina Sharpness:** Always capture at `window.scale_factor()` (`pixel_w, pixel_h`) so Retina sharpness is preserved, while `NeuralFlowGen` runs internally on a compact `320x180` (`flow_scale = 0.5`) FP16 grid to prevent M1 thermal throttling.
+3. **Metal Texture Aliasing & Threadgroup Memory:**
+   - Never bind the same `MTLTexture` as both `access::read`/`sample` and `access::write` in a single compute dispatch.
+   - Always pass valid dummy textures (`&self.prior`, `&self.flow_out`, `&self.mask_out`) instead of `None` to active shader texture slots in `neural_flow.metal`.
+   - Declare `threadgroup` arrays at the top scope of `kernel` functions, never inside `if` branches.
+   - Always call `cmd.waitUntilCompleted()` after `NeuralFlowGen::generate` before `Presenter` reads `out_tex` to prevent frame flickering.
+4. **Coordinate Systems:** `ScreenCaptureKit` and `CGWindowListCopyWindowInfo` use top-left origin (`Y` down); AppKit `NSWindow::setFrame` uses bottom-left origin (`Y` up). Always convert via `snap_to_sc_rect` with `display: false`.
+5. **Context Discipline for Local Agents:** Never scan `/reference_neural` or `target/`. Read only the specific source files required for the task.
