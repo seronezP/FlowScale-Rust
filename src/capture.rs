@@ -262,13 +262,26 @@ impl ScreenCapture {
         pixel_height: u32,
         target_fps: u32,
     ) -> Result<Self, String> {
+        // Cap the capture buffer at ~1440p (2200 px wide) on Retina displays. The presenter
+        // upscales cleanly to the full CAMetalLayer, while the smaller capture surface cuts
+        // GPU memory bandwidth substantially so fullscreen mode holds a locked 30 -> 60 FPS.
+        let mut capture_w = pixel_width;
+        let mut capture_h = pixel_height;
+        if capture_w > 2200 && capture_w > 0 {
+            let scale = 2200.0 / capture_w as f64;
+            capture_w = 2200;
+            capture_h = ((capture_h as f64 * scale).round() as u32).max(2);
+        }
+        capture_w = (capture_w & !1).max(2);
+        capture_h = (capture_h & !1).max(2);
+
         let filter = unsafe {
             SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
         };
         let config = unsafe { SCStreamConfiguration::new() };
         unsafe {
-            config.setWidth(pixel_width as usize);
-            config.setHeight(pixel_height as usize);
+            config.setWidth(capture_w as usize);
+            config.setHeight(capture_h as usize);
             config.setPixelFormat(0x42475241); // 'BGRA'
             config.setQueueDepth(2);
             config.setShowsCursor(false);

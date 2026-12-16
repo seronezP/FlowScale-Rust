@@ -8,19 +8,21 @@ pub enum GlobalHotkey {
     ToggleNeural,
     CycleQuality,
     ToggleSplit,
+    ToggleCap30,
     Quit,
 }
 
 static HOTKEY_QUEUE: OnceLock<Mutex<Vec<GlobalHotkey>>> = OnceLock::new();
-static HOTKEY_HELD: OnceLock<Mutex<[bool; 6]>> = OnceLock::new();
+static HOTKEY_HELD: OnceLock<Mutex<[bool; 7]>> = OnceLock::new();
 
-const HOTKEY_CODES: [u16; 6] = [97, 98, 100, 101, 109, 12];
-const HOTKEY_ACTIONS: [GlobalHotkey; 6] = [
+const HOTKEY_CODES: [u16; 7] = [97, 98, 100, 101, 109, 103, 12];
+const HOTKEY_ACTIONS: [GlobalHotkey; 7] = [
     GlobalHotkey::ToggleOverlay, // F6
     GlobalHotkey::CycleMode,     // F7
     GlobalHotkey::ToggleNeural,  // F8
     GlobalHotkey::CycleQuality,  // F9
     GlobalHotkey::ToggleSplit,   // F10
+    GlobalHotkey::ToggleCap30,   // F11
     GlobalHotkey::Quit,          // Ctrl + Q
 ];
 
@@ -28,8 +30,8 @@ fn hotkey_queue() -> &'static Mutex<Vec<GlobalHotkey>> {
     HOTKEY_QUEUE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn hotkey_held() -> &'static Mutex<[bool; 6]> {
-    HOTKEY_HELD.get_or_init(|| Mutex::new([false; 6]))
+fn hotkey_held() -> &'static Mutex<[bool; 7]> {
+    HOTKEY_HELD.get_or_init(|| Mutex::new([false; 7]))
 }
 
 fn hotkey_index_for_keycode(keycode: i64) -> Option<usize> {
@@ -139,7 +141,7 @@ unsafe extern "C" fn event_tap_callback(
     event
 }
 
-/// Starts a background listen-only CGEventTap for F6-F10 and Ctrl+Q hotkeys across all apps
+/// Starts a background listen-only CGEventTap for F6-F11 and Ctrl+Q hotkeys across all apps
 pub fn start_global_hotkeys() {
     unsafe {
         // tap = 0 (kCGHIDEventTap), place = 0 (HeadInsert), options = 1 (ListenOnly), mask = KeyDown | KeyUp
@@ -152,7 +154,7 @@ pub fn start_global_hotkeys() {
             std::ptr::null_mut(),
         );
         if tap.is_null() {
-            eprintln!("Warning: CGEventTapCreate returned null (grant Input Monitoring / Accessibility permission to terminal/app for F6-F10 and Ctrl+Q hotkeys).");
+            eprintln!("Warning: CGEventTapCreate returned null (grant Input Monitoring / Accessibility permission to terminal/app for F6-F11 and Ctrl+Q hotkeys).");
             return;
         }
         let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);

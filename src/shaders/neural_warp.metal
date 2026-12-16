@@ -68,12 +68,18 @@ kernel void neural_warp(
     const float colorDiff = length(wa - wb);
     const float flowErr   = length(flowF + flowB);
     const float occlusion = saturate(max(
-        smoothstep(0.18f, 0.32f, colorDiff),
+        smoothstep(0.14f, 0.30f, colorDiff),
         smoothstep(2.0f, 6.0f, flowErr) * 0.75f));
     const float temporalBias = cb.t < 0.5f ? 1.0f : 0.0f;
     const float wPrev = mix(mask, temporalBias, occlusion);
 
-    const float3 center = saturate(wa * wPrev + wb * (1.0f - wPrev) + res);
+    // Edge-aware occlusion fallback: when the warped forward and backward samples diverge in
+    // color, smoothly pull the result toward the temporally closer unwarped frame. This removes
+    // tearing around held items, crosshair edges, and tree leaves without softening flat regions.
+    const float3 warped = saturate(wa * wPrev + wb * (1.0f - wPrev) + res);
+    const float3 fallback = saturate(cb.t < 0.5f ? prevCenter : curCenter);
+    const float edgeBlend = smoothstep(0.14f, 0.30f, colorDiff);
+    const float3 center = mix(warped, fallback, edgeBlend);
 
     // Subtle 5-tap contrast-adaptive sharpening on the warped output so bilinear sampling
     // never softens crisp block textures and foliage.

@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -11,6 +12,7 @@ use objc2_metal::{
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
     MTLRenderPipelineState, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
     MTLSamplerState, MTLSize, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLViewport,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -40,10 +42,11 @@ pub struct Presenter {
     lanczos_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     sam_linear: Retained<ProtocolObject<dyn MTLSamplerState>>,
     sam_point: Retained<ProtocolObject<dyn MTLSamplerState>>,
-    /// Intermediate full-drawable-size target for the Lanczos-3 upscale pass.
-    upscaled_tex: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
-    drawable_w: u32,
-    drawable_h: u32,
+    /// Intermediate target for the Lanczos-3 upscale pass (matches the
+    /// aspect-fitted viewport dimensions).
+    upscaled_tex: RefCell<Option<Retained<ProtocolObject<dyn MTLTexture>>>>,
+    drawable_w: Cell<u32>,
+    drawable_h: Cell<u32>,
 }
 
 fn make_upscaled_texture(
@@ -157,23 +160,25 @@ impl Presenter {
             lanczos_pso,
             sam_linear,
             sam_point,
-            upscaled_tex,
-            drawable_w: w,
-            drawable_h: h,
+            upscaled_tex: RefCell::new(upscaled_tex),
+            drawable_w: Cell::new(w),
+            drawable_h: Cell::new(h),
         })
     }
 
     pub fn resize(&mut self, width: u32, height: u32, scale_factor: f64) {
         let w = width.max(1);
         let h = height.max(1);
-        if w != self.drawable_w || h != self.drawable_h || self.upscaled_tex.is_none() {
-            self.upscaled_tex = make_upscaled_texture(&self.device, w, h);
+        let cur_w = self.drawable_w.get();
+        let cur_h = self.drawable_h.get();
+        if w != cur_w || h != cur_h || self.upscaled_tex.borrow().is_none() {
+            *self.upscaled_tex.get_mut() = make_upscaled_texture(&self.device, w, h);
         }
-        self.drawable_w = w;
-        self.drawable_h = h;
+        self.drawable_w.set(w);
+        self.drawable_h.set(h);
         self.layer.setContentsScale(scale_factor);
         self.layer
-            .setDrawableSize(NSSize::new(self.drawable_w as f64, self.drawable_h as f64));
+            .setDrawableSize(NSSize::new(w as f64, h as f64));
     }
 
     pub fn present(
@@ -184,45 +189,80 @@ impl Presenter {
         is_generated: bool,
         use_lanczos: bool,
     ) {
+        let _ = use_lanczos;
         let Some(drawable) = self.layer.nextDrawable() else {
             return;
         };
 
-        let dst_w = self.drawable_w.max(1) as f32;
-        let dst_h = self.drawable_h.max(1) as f32;
+        // Query the actual drawable texture size and keep our tracked dimensions
+        // and upscale target in sync with the drawable.
+        let dst_tex = drawable.texture();
+        let out_w = dst_tex.width() as u32;
+        let out_h = dst_tex.height() as u32;
+        if out_w == 0 || out_h == 0 {
+            return;
+        }
 
-        // Lossless Scaling style spatial upscale: only worth it when the captured
-        // frame is smaller than the drawable (windowed game stretched to fullscreen).
-        let needs_upscale = use_lanczos
-            && (tex.width() as u32 != self.drawable_w || tex.height() as u32 != self.drawable_h);
+        if out_w != self.drawable_w.get() || out_h != self.drawable_h.get() {
+            self.drawable_w.set(out_w);
+            self.drawable_h.set(out_h);
+            *self.upscaled_tex.borrow_mut() = make_upscaled_texture(&self.device, out_w, out_h);
+        }
+
+        // Aspect-preserving viewport rectangle inside the drawable, based on the
+        // input capture texture's aspect ratio. This centers 16:9 content on
+        // 16:10 displays instead of stretching it vertically.
+        let tex_w = tex.width().max(1) as u32;
+        let tex_h = tex.height().max(1) as u32;
+        let src_aspect = tex_w as f32 / tex_h as f32;
+        let dst_aspect = out_w as f32 / out_h as f32;
+        let (vp_w, vp_h) = if src_aspect > dst_aspect {
+            let vp_w = out_w;
+            let vp_h = ((out_w as f32 / src_aspect).round() as u32).clamp(1, out_h);
+            (vp_w, vp_h)
+        } else {
+            let vp_h = out_h;
+            let vp_w = ((out_h as f32 * src_aspect).round() as u32).clamp(1, out_w);
+            (vp_w, vp_h)
+        };
+        let vp_x = (out_w - vp_w) / 2;
+        let vp_y = (out_h - vp_h) / 2;
+
+        // Any mismatch between the capture texture and the aspect-fitted viewport
+        // (fullscreen scaling of a smaller window, or a Retina capture capped at
+        // <= 2200px) must be Lanczos-3 upscaled into the viewport-sized target.
+        let needs_upscale = tex_w != vp_w || tex_h != vp_h;
+        if needs_upscale {
+            let mut guard = self.upscaled_tex.borrow_mut();
+            let needs_realloc = guard.as_ref().map_or(true, |up| {
+                up.width() as u32 != vp_w || up.height() as u32 != vp_h
+            });
+            if needs_realloc {
+                *guard = make_upscaled_texture(&self.device, vp_w, vp_h);
+            }
+        }
+
+        // Split-Screen keeps the raw capture on the left (`orig_tex`) and the
+        // upscaled + generated result on the right. Both are sampled with the
+        // same normalized UVs inside the exact same viewport.
+        let upscaled_guard = self.upscaled_tex.borrow();
         let upscaled = if needs_upscale {
-            self.upscaled_tex.as_ref().filter(|up| {
-                up.width() as u32 == self.drawable_w && up.height() as u32 == self.drawable_h
+            upscaled_guard.as_ref().filter(|up| {
+                up.width() as u32 == vp_w && up.height() as u32 == vp_h
             })
         } else {
             None
         };
-
-        // Split-Screen keeps the raw capture on the left (`orig_tex`) and the
-        // upscaled + generated result on the right.
         let present_tex: &ProtocolObject<dyn MTLTexture> = match upscaled {
             Some(up) => &**up,
             None => tex,
         };
 
-        let src_w = present_tex.width().max(1) as f32;
-        let src_h = present_tex.height().max(1) as f32;
-
-        let src_aspect = src_w / src_h;
-        let dst_aspect = dst_w / dst_h;
-        let (scale_x, scale_y) = if src_aspect > dst_aspect {
-            (1.0, dst_aspect / src_aspect)
-        } else {
-            (src_aspect / dst_aspect, 1.0)
-        };
         let uniforms = PresentUniforms {
-            scale: [scale_x, scale_y],
-            offset: [(1.0 - scale_x) * 0.5, (1.0 - scale_y) * 0.5],
+            // The viewport below already applies the exact aspect-fitted
+            // rectangle; the vertex shader's quad transform is identity here.
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
             split_x,
             is_generated: i32::from(is_generated),
         };
@@ -234,8 +274,8 @@ impl Presenter {
 
         if let Some(up) = upscaled {
             let cb = FgCb {
-                src_size: [tex.width() as u32, tex.height() as u32],
-                dst_size: [self.drawable_w, self.drawable_h],
+                src_size: [tex_w, tex_h],
+                dst_size: [vp_w, vp_h],
                 ..Default::default()
             };
 
@@ -251,8 +291,8 @@ impl Presenter {
                 enc.setBytes_length_atIndex(ptr, std::mem::size_of::<FgCb>(), 0);
             }
             let grid = MTLSize {
-                width: (self.drawable_w as usize).div_ceil(LANCZOS_TG),
-                height: (self.drawable_h as usize).div_ceil(LANCZOS_TG),
+                width: (vp_w as usize).div_ceil(LANCZOS_TG),
+                height: (vp_h as usize).div_ceil(LANCZOS_TG),
                 depth: 1,
             };
             let tg = MTLSize {
@@ -267,7 +307,7 @@ impl Presenter {
         let rpd = MTLRenderPassDescriptor::new();
         unsafe {
             let att = rpd.colorAttachments().objectAtIndexedSubscript(0);
-            att.setTexture(Some(&drawable.texture()));
+            att.setTexture(Some(&dst_tex));
             att.setLoadAction(MTLLoadAction::Clear);
             att.setStoreAction(MTLStoreAction::Store);
         }
@@ -277,11 +317,20 @@ impl Presenter {
             .expect("Failed to create renderCommandEncoder");
 
         enc.setRenderPipelineState(&self.pso);
+        enc.setViewport(MTLViewport {
+            originX: vp_x as f64,
+            originY: vp_y as f64,
+            width: vp_w as f64,
+            height: vp_h as f64,
+            znear: 0.0,
+            zfar: 1.0,
+        });
         unsafe {
             enc.setFragmentTexture_atIndex(Some(present_tex), 0);
             enc.setFragmentTexture_atIndex(Some(orig_tex), 1);
             enc.setFragmentSamplerState_atIndex(Some(&self.sam_linear), 0);
             let ptr = NonNull::new_unchecked(&uniforms as *const PresentUniforms as *mut c_void);
+            enc.setVertexBytes_length_atIndex(ptr, std::mem::size_of::<PresentUniforms>(), 0);
             enc.setFragmentBytes_length_atIndex(ptr, std::mem::size_of::<PresentUniforms>(), 0);
             enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
         }

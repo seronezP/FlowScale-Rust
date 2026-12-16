@@ -109,5 +109,12 @@ kernel void warp_blend(
         return;
     }
 
-    dst.write(float4(max(mix(cPrev, cCur, t), 0.0f), 1.0f), pixel);
+    // Edge-aware occlusion blending: when the warped forward/backward samples diverge strongly,
+    // blend smoothly toward the temporally closer unwarped frame to eliminate tearing around
+    // held items, crosshair edges, and foliage.
+    const float3 warped = mix(cPrev, cCur, t);
+    const float colorDiff = length(cPrev - cCur);
+    const float3 fallback = (t < 0.5f) ? prevCenter : curCenter;
+    const float edgeBlend = smoothstep(0.14f, 0.30f, colorDiff);
+    dst.write(float4(max(mix(warped, fallback, edgeBlend), 0.0f), 1.0f), pixel);
 }

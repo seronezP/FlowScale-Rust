@@ -79,7 +79,7 @@ impl Telemetry {
         let split_tag = if split_screen { " | SPLIT" } else { "" };
 
         let hud_str = format!(
-            "FlowScale [{} | {} | {}] | {}{}\nFPS: {:.1} -> {:.1} (+{:.1} gen) | GPU: {:.1}ms | F6: Overlay | F7: Mode | F8: Engine | F9: Qual | F10: Split",
+            "FlowScale [{} | {} | {}] | {}{}\nFPS: {:.1} -> {:.1} (+{:.1} gen) | GPU: {:.1}ms | F6: Overlay | F7: Mode | F8: Engine | F9: Qual | F10: Split | F11: 30cap",
             mode_name,
             engine_tag,
             quality_name,

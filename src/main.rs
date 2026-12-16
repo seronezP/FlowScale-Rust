@@ -111,6 +111,16 @@ impl FlowScaleApp {
         }
     }
 
+    /// Toggles the 30fps source cap and drops the frame history so the newly
+    /// accepted cadence does not blend against stale frames.
+    fn toggle_cap_30fps(&mut self) {
+        self.cap_30fps = !self.cap_30fps;
+        if let Some(fg) = &mut self.framegen {
+            fg.reset_history();
+        }
+        println!("30fps cap: {}", if self.cap_30fps { "30cap" } else { "uncap" });
+    }
+
     fn cycle_quality(&mut self) {
         self.settings.fg_quality = match self.settings.fg_quality {
             FgQuality::Performance => FgQuality::Balanced,
@@ -346,6 +356,10 @@ impl FlowScaleApp {
             win.set_outer_position(LogicalPosition::new(x, y));
             let _ = win.request_inner_size(LogicalSize::new(w, h));
             snap_to_sc_rect(win, x, y, w, h);
+            if let Some(presenter) = &mut self.presenter {
+                let sz = win.inner_size();
+                presenter.resize(sz.width, sz.height, win.scale_factor());
+            }
             let _ = overlay::sync_control_panel(
                 win,
                 false,
@@ -461,6 +475,9 @@ impl ApplicationHandler for FlowScaleApp {
                     Key::Named(NamedKey::F10) => {
                         self.split_screen = !self.split_screen;
                     }
+                    Key::Named(NamedKey::F11) => {
+                        self.toggle_cap_30fps();
+                    }
                     Key::Character(ref c) if c.eq_ignore_ascii_case("c") => {
                         self.cap_30fps = !self.cap_30fps;
                         self.rebuild_pacer();
@@ -483,6 +500,7 @@ impl ApplicationHandler for FlowScaleApp {
                         overlay::GlobalHotkey::ToggleSplit => {
                             self.split_screen = !self.split_screen;
                         }
+                        overlay::GlobalHotkey::ToggleCap30 => self.toggle_cap_30fps(),
                         overlay::GlobalHotkey::Quit => {
                             event_loop.exit();
                             return;
@@ -545,7 +563,7 @@ impl ApplicationHandler for FlowScaleApp {
 
                 if let Some(frame) = capture.take_latest() {
                     let accept =
-                        !self.cap_30fps || (frame.timestamp - self.last_capture_time >= 0.031);
+                        !self.cap_30fps || (frame.timestamp - self.last_capture_time >= 0.025);
                     if accept {
                         self.last_capture_time = frame.timestamp;
                         fg.on_new_real_frame(&frame.texture);
