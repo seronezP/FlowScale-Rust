@@ -6,6 +6,7 @@ pub mod pacer;
 pub mod presenter;
 pub mod settings;
 pub mod shaders;
+pub mod telemetry;
 
 use std::time::Instant;
 
@@ -20,36 +21,11 @@ use winit::window::{Window, WindowId, WindowLevel};
 
 use crate::capture::ScreenCapture;
 use crate::framegen::FrameGen;
-use crate::overlay::{set_native_overlay, snap_to_sc_rect, update_hud_text};
+use crate::overlay::{set_native_overlay, snap_to_sc_rect};
 use crate::pacer::{PacerMath, TickKind};
 use crate::presenter::Presenter;
 use crate::settings::{FgMode, FgQuality, Settings};
-
-struct DebugStats {
-    last_update: Instant,
-    captured_frames: u32,
-    presented_real: u32,
-    presented_gen: u32,
-    last_in_fps: f32,
-    last_out_fps: f32,
-    last_gen_fps: f32,
-    mode_factor: i32,
-}
-
-impl DebugStats {
-    fn new() -> Self {
-        Self {
-            last_update: Instant::now(),
-            captured_frames: 0,
-            presented_real: 0,
-            presented_gen: 0,
-            last_in_fps: 0.0,
-            last_out_fps: 0.0,
-            last_gen_fps: 0.0,
-            mode_factor: 1,
-        }
-    }
-}
+use crate::telemetry::Telemetry;
 
 struct FlowScaleApp {
     settings: Settings,
@@ -60,7 +36,7 @@ struct FlowScaleApp {
     framegen: Option<FrameGen>,
     pacer: PacerMath,
     start_time: Instant,
-    stats: DebugStats,
+    stats: Telemetry,
     overlay_mode: bool,
     split_screen: bool,
     cap_30fps: bool,
@@ -81,7 +57,7 @@ impl FlowScaleApp {
             framegen: None,
             pacer: PacerMath::new(clamp_max, factor),
             start_time: Instant::now(),
-            stats: DebugStats::new(),
+            stats: Telemetry::new(),
             overlay_mode: false,
             split_screen: false,
             cap_30fps: false,
@@ -235,7 +211,6 @@ impl ApplicationHandler for FlowScaleApp {
                             FgMode::Classic => FgMode::Off,
                         };
                         self.rebuild_pacer();
-                        self.stats.mode_factor = self.settings.fg_mode.factor() as i32;
                     }
                     Key::Character(ref c) if c.eq_ignore_ascii_case("q") => {
                         self.settings.fg_quality = match self.settings.fg_quality {
@@ -267,7 +242,9 @@ impl ApplicationHandler for FlowScaleApp {
                                 FgMode::Off => FgMode::X2,
                                 FgMode::X2 => FgMode::X3,
                                 FgMode::X3 => FgMode::X4,
-                                FgMode::X4 => FgMode::Off, _ => FgMode::X2, _ => FgMode::X2,
+                                FgMode::X4 => FgMode::Neural,
+                                FgMode::Neural => FgMode::Classic,
+                                FgMode::Classic => FgMode::Off,
                             };
                             self.rebuild_pacer();
                         }
@@ -317,7 +294,7 @@ impl ApplicationHandler for FlowScaleApp {
                         self.last_capture_time = frame.timestamp;
                         fg.on_new_real_frame(&frame.texture);
                         self.pacer.on_source_frame(frame.timestamp);
-                        self.stats.captured_frames += 1;
+                        self.stats.record_capture();
                     }
                 }
 
@@ -329,53 +306,38 @@ impl ApplicationHandler for FlowScaleApp {
                     TickKind::Real => {
                         if let Some(tex) = fg.previous_frame() {
                             presenter.present(tex, tex, split_x, false);
-                            self.stats.presented_real += 1;
+                            self.stats.record_real();
                         }
                     }
                     TickKind::Current => {
                         if let Some(tex) = fg.current_frame() {
                             presenter.present(tex, tex, split_x, false);
-                            self.stats.presented_real += 1;
+                            self.stats.record_real();
                         }
                     }
                     TickKind::Generated => {
+                        let gen_start = Instant::now();
                         let tex = fg.generate(decision.t);
+                        let gen_duration = gen_start.elapsed();
                         presenter.present(tex, tex, split_x, true);
-                        self.stats.presented_gen += 1;
+                        self.stats.record_generated(gen_duration);
                     }
                     TickKind::Skip => { std::thread::sleep(std::time::Duration::from_millis(1)); }
                 }
 
-                let elapsed = self.stats.last_update.elapsed().as_secs_f64();
-                if elapsed >= 0.5 {
-                    let cap_fps = self.stats.captured_frames as f64 / elapsed;
-                    let total_out =
-                        (self.stats.presented_real + self.stats.presented_gen) as f64 / elapsed;
-                    let gen_fps = self.stats.presented_gen as f64 / elapsed;
-
+                if let Some(hud_str) = self.stats.tick_hud(
+                    self.settings.fg_mode.name(),
+                    fg.use_neural,
+                    self.settings.fg_quality.name(),
+                    self.cap_30fps,
+                    self.split_screen,
+                ) {
                     if let Some(win) = &self.window {
-                        let cap_tag = if self.cap_30fps { "30cap" } else { "uncap" };
-                        let split_tag = if self.split_screen { " | SPLIT" } else { "" };
-                        let hud_str = format!(
-                            "FlowScale [{} | {} | {}{}] In: {:.1} -> Out: {:.1} FPS (Gen: +{:.1})",
-                            self.settings.fg_mode.name(),
-                            self.settings.fg_quality.name(),
-                            cap_tag,
-                            split_tag,
-                            cap_fps,
-                            total_out,
-                            gen_fps,
-                        );
                         win.set_title(&hud_str);
                         if self.overlay_mode {
                             overlay::update_hud_text(win, &hud_str);
                         }
                     }
-
-                    self.stats.captured_frames = 0;
-                    self.stats.presented_real = 0;
-                    self.stats.presented_gen = 0;
-                    self.stats.last_update = Instant::now();
                 }
 
                 if let Some(win) = &self.window {

@@ -6,19 +6,20 @@ Native macOS port of FlowScale written in Rust, using **Apple Metal** compute sh
 - **Target hardware:** Apple Silicon (tested on MacBook Air M1, 60Hz display, passive cooling — keep GPU/CPU thermal footprint low).
 
 ## Repository Layout
-- `src/main.rs` — `winit 0.30` event loop, hotkey handling, 33ms overlay bounds sync, and telemetry formatting.
+- `src/main.rs` — `winit 0.30` event loop, hotkey handling, 33ms overlay bounds sync, and HUD wiring through `Telemetry`.
 - `src/capture.rs` — `ScreenCaptureKit` (`SCStream`) zero-copy capture (`CMSampleBuffer` -> `IOSurface` -> `MTLTexture` `BGRA8Unorm`), window enumeration (`WindowInfo` with `window_id`, `owner_pid`, `app_name`, bounds).
 - `src/framegen.rs` — Frame generation orchestrator (`FrameGen`). Switches between `NeuralFlowGen` (`use_neural = true`) and classic 5-pass optical flow (`rgba_to_y`, `downsample2x`, `flow_coarse`, `flow_refine`, `warp_blend`).
-- `src/neural.rs` — Native Metal FP16 (`half4`) inference engine (`NeuralFlowGen`) for the 5-scale `FlowMaskLite` network, loading binary weights (`FSNW v3`) from `models/neural_hlsl_weights.bin`.
+- `src/neural/` — Native Metal FP16 (`half4`) inference engine (`NeuralFlowGen`) for the 5-scale `FlowMaskLite` network, loading binary weights (`FSNW v3`) from `models/neural_hlsl_weights.bin`.
 - `src/pacer.rs` — Frame pacing scheduler (`PacerMath`) emitting `Real`, `Generated(t)`, `Current`, or `Skip`.
 - `src/presenter.rs` — `CAMetalLayer` presentation pipeline (`setOpaque(true)`, `setDisplaySyncEnabled(true)` for hardware VSync).
-- `src/overlay.rs` — Native AppKit/CoreGraphics integration:
+- `src/overlay/` — Native AppKit/CoreGraphics integration:
   - `set_native_overlay`: `NSStatusWindowLevel` (25) + `setIgnoresMouseEvents(true)`.
   - `hide_from_dock`: `NSApplicationActivationPolicyAccessory` (`1`).
   - `get_live_window_bounds` & `sync_overlay_with_target`: live `CGWindowListCopyWindowInfo` tracking + `orderOut` auto-hide when switching away from target PID.
   - `update_hud_text`: native transparent `NSTextField` telemetry HUD in top-left corner.
   - `start_global_hotkeys` & `drain_global_hotkeys`: listen-only `CGEventTap` for `Option + Key` (`F`, `Space`, `N`, `Q`, `V`, `Esc`).
 - `src/settings.rs` — `Settings`, `FgMode` (`Off`, `X2`, `X3`, `X4`, `Neural`, `Classic`), `FgQuality` (`Performance`, `Balanced`, `Quality`).
+- `src/telemetry.rs` — `Telemetry` frame counters (`record_capture`, `record_real`, `record_generated`) and the 0.5s HUD formatter (`tick_hud`) with smoothed GPU generation time and `[NEURAL]` / `[CLASSIC]` engine tag.
 - `src/shaders/` — Metal Shading Language (`.metal`) kernels (`neural_flow.metal`, `neural_warp.metal`, `lanczos3.metal`, `present.metal`, etc.).
 - `models/neural_hlsl_weights.bin` — Pre-trained `FSNW v3` weights (tracked in Git).
 
