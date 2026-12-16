@@ -18,13 +18,19 @@ pub fn set_native_overlay(window: &Window, enabled: bool) {
             return;
         }
         if enabled {
-            let _: () = msg_send![ns_window, setLevel: 25isize];
-            let behavior: usize = (1 << 0) | (1 << 8);
+            // Use CGShieldingWindowLevel (1000) so fullscreen OpenGL/Metal games
+            // cannot cover the overlay when the left mouse button is clicked.
+            let _: () = msg_send![ns_window, setLevel: 1000isize];
+            // Never let macOS auto-hide the overlay when another app becomes key.
+            let _: () = msg_send![ns_window, setHidesOnDeactivate: false];
+            // CanJoinAllSpaces | Stationary | FullScreenAuxiliary
+            let behavior: usize = (1usize << 0) | (1usize << 4) | (1usize << 8);
             let _: () = msg_send![ns_window, setCollectionBehavior: behavior];
             let _: () = msg_send![ns_window, setIgnoresMouseEvents: true];
             let _: () = msg_send![ns_window, setHasShadow: false];
             let _: () = msg_send![ns_window, orderFrontRegardless];
         } else {
+            let _: () = msg_send![ns_window, setHidesOnDeactivate: false];
             let _: () = msg_send![ns_window, setIgnoresMouseEvents: false];
             let _: () = msg_send![ns_window, setLevel: 0isize];
             let _: () = msg_send![ns_window, setCollectionBehavior: 0usize];
@@ -62,6 +68,11 @@ pub fn snap_to_sc_rect(window: &Window, sc_x: f64, sc_y: f64, sc_w: f64, sc_h: f
             NSSize::new(sc_w.max(1.0), sc_h.max(1.0)),
         );
         let _: () = msg_send![ns_window, setFrame: target_rect, display: false];
+        let content: *mut AnyObject = msg_send![ns_window, contentView];
+        if !content.is_null() {
+            let bounds: NSRect = msg_send![ns_window, bounds];
+            let _: () = msg_send![content, setFrame: bounds];
+        }
     }
 }
 
@@ -204,12 +215,17 @@ pub fn sync_overlay_with_target(
 
         let front_pid = frontmost_pid();
         let self_pid = std::process::id() as i32;
+        let visible: bool = msg_send![ns_window, isVisible];
         if front_pid == target_pid {
-            let _: () = msg_send![ns_window, orderFrontRegardless];
+            if !visible {
+                let _: () = msg_send![ns_window, orderFrontRegardless];
+            }
             let (x, y, w, h) = fallback;
             snap_to_sc_rect(window, x, y, w, h);
         } else if front_pid != self_pid {
-            let _: () = msg_send![ns_window, orderOut: std::ptr::null_mut::<AnyObject>()];
+            if visible {
+                let _: () = msg_send![ns_window, orderOut: std::ptr::null_mut::<AnyObject>()];
+            }
         }
     }
 }

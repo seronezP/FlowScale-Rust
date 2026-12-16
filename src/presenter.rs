@@ -5,7 +5,7 @@ use std::ptr::NonNull;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_foundation::{NSSize, NSString};
+use objc2_foundation::{NSRect, NSSize, NSString};
 use objc2_metal::{
     MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
     MTLComputePipelineState, MTLDevice, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
@@ -36,6 +36,7 @@ struct PresentUniforms {
 
 pub struct Presenter {
     layer: Retained<CAMetalLayer>,
+    ns_view: *mut AnyObject,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     pso: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -88,12 +89,13 @@ impl Presenter {
         layer.setContentsScale(window.scale_factor());
         layer.setDrawableSize(NSSize::new(w as f64, h as f64));
 
+        let ns_view: *mut AnyObject;
         let handle = window
             .window_handle()
             .map_err(|e| format!("Failed to get window handle: {:?}", e))?;
         match handle.as_raw() {
             RawWindowHandle::AppKit(appkit) => {
-                let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
+                ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
                 unsafe {
                     let _: () = msg_send![ns_view, setWantsLayer: true];
                     let layer_ptr: *const CAMetalLayer = Retained::as_ptr(&layer);
@@ -154,6 +156,7 @@ impl Presenter {
 
         Ok(Self {
             layer,
+            ns_view,
             queue,
             device: device.clone(),
             pso,
@@ -203,6 +206,20 @@ impl Presenter {
             return;
         }
 
+        // Keep the CAMetalLayer pinned to 100% of the host view/window bounds
+        // and the drawable size matched to the actual drawable.
+        unsafe {
+            if !self.ns_view.is_null() {
+                let bounds: NSRect = msg_send![self.ns_view, bounds];
+                let _: () = msg_send![&*self.layer, setFrame: bounds];
+            }
+        }
+        let cur_drawable = self.layer.drawableSize();
+        if cur_drawable.width != out_w as f64 || cur_drawable.height != out_h as f64 {
+            self.layer
+                .setDrawableSize(NSSize::new(out_w as f64, out_h as f64));
+        }
+
         if out_w != self.drawable_w.get() || out_h != self.drawable_h.get() {
             self.drawable_w.set(out_w);
             self.drawable_h.set(out_h);
@@ -210,13 +227,18 @@ impl Presenter {
         }
 
         // Aspect-preserving viewport rectangle inside the drawable, based on the
-        // input capture texture's aspect ratio. This centers 16:9 content on
-        // 16:10 displays instead of stretching it vertically.
+        // input capture texture's aspect ratio. When the capture aspect ratio is
+        // within 6% of the display aspect ratio (e.g. a fullscreen window that
+        // excludes the macOS menu bar), stretch to fill the entire drawable with
+        // zero letterboxing/pillarboxing.
         let tex_w = tex.width().max(1) as u32;
         let tex_h = tex.height().max(1) as u32;
         let src_aspect = tex_w as f32 / tex_h as f32;
         let dst_aspect = out_w as f32 / out_h as f32;
-        let (vp_w, vp_h) = if src_aspect > dst_aspect {
+        let aspect_diff = ((src_aspect - dst_aspect) / dst_aspect).abs();
+        let (vp_w, vp_h) = if aspect_diff <= 0.06 {
+            (out_w, out_h)
+        } else if src_aspect > dst_aspect {
             let vp_w = out_w;
             let vp_h = ((out_w as f32 / src_aspect).round() as u32).clamp(1, out_h);
             (vp_w, vp_h)
