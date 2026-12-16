@@ -7,8 +7,11 @@ Native macOS port of FlowScale written in Rust, using **Apple Metal** compute sh
 
 ## Repository Layout
 - `src/main.rs` — `winit 0.30` event loop, hotkey handling, 33ms overlay bounds sync, and HUD wiring through `Telemetry`.
+- `src/window_picker.rs` — Target window selection: lists shareable windows (`ScreenCapture::list_windows`), prints the `=== Available Windows ===` diagnostic table, skips system/self windows (smaller than `300x200`), and matches the optional CLI filter against `app_name`, `title`, or `window_id`.
 - `src/capture.rs` — `ScreenCaptureKit` (`SCStream`) zero-copy capture (`CMSampleBuffer` -> `IOSurface` -> `MTLTexture` `BGRA8Unorm`), window enumeration (`WindowInfo` with `window_id`, `owner_pid`, `app_name`, bounds).
-- `src/framegen.rs` — Frame generation orchestrator (`FrameGen`). Switches between `NeuralFlowGen` (`use_neural = true`) and classic 5-pass optical flow (`rgba_to_y`, `downsample2x`, `flow_coarse`, `flow_refine`, `warp_blend`).
+- `src/framegen/` — Frame generation orchestrator and engines:
+  - `mod.rs`: `FrameGen` — owns engine selection (`NeuralFlowGen` when available vs. classic optical flow), the `use_neural` toggle, `generate` / `generate_pair`, and delegates all Metal work to the selected engine.
+  - `classic.rs`: `ClassicFlowGen` — the classic 5-pass Metal optical-flow pipeline (`rgba_to_y`, `downsample2x`, `flow_coarse`, `flow_refine`, `warp_blend`) with its own brightness pyramids, flow textures, samplers, PSOs, and quality/artifact-suppression tuning.
 - `src/neural/` — Native Metal FP16 (`half4`) inference engine (`NeuralFlowGen`) for the 5-scale `FlowMaskLite` network, loading binary weights (`FSNW v3`) from `models/neural_hlsl_weights.bin`.
 - `src/pacer.rs` — Frame pacing scheduler (`PacerMath`) emitting `Real`, `Generated(t)`, `Current`, or `Skip`.
 - `src/presenter.rs` — `CAMetalLayer` presentation pipeline (`setOpaque(true)`, `setDisplaySyncEnabled(true)` for hardware VSync).

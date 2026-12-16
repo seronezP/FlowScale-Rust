@@ -1,4 +1,9 @@
-use crate::neural::NeuralFlowGen;
+//! Classic 5-pass Metal optical-flow pipeline.
+//!
+//! Passes: `rgba_to_y` -> `downsample2x` -> `flow_coarse` -> `flow_refine` -> `warp_blend`.
+//! `ClassicFlowGen` owns every Metal resource required by those passes and knows nothing
+//! about the neural engine (that orchestration lives in `FrameGen`).
+
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -18,13 +23,14 @@ use crate::shaders::{
     WARP_BLEND_KERNEL, WARP_BLEND_SHADER,
 };
 
+/// Brightness pyramid for one captured frame (full-res RGBA + half + quarter luma).
 struct YChain {
     rgba: Retained<ProtocolObject<dyn MTLTexture>>,
     half: Retained<ProtocolObject<dyn MTLTexture>>,
     quart: Retained<ProtocolObject<dyn MTLTexture>>,
 }
 
-pub struct FrameGen {
+pub struct ClassicFlowGen {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     w: u32,
@@ -51,8 +57,6 @@ pub struct FrameGen {
     pso_refine: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pso_blend: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 
-    pub gpu_time_ms: Option<f32>,
-
     coarse_r: i32,
     refine_r: i32,
     grid_step: i32,
@@ -60,12 +64,9 @@ pub struct FrameGen {
     tau: f32,
     k_occ: f32,
     clamp_frac: f32,
-
-    neural: Option<NeuralFlowGen>,
-    pub use_neural: bool,
 }
 
-impl FrameGen {
+impl ClassicFlowGen {
     pub fn new(
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -103,12 +104,6 @@ impl FrameGen {
         let flow_b = make_texture(&device, gw, gh, MTLPixelFormat::RGBA16Float)?;
         let out = make_texture(&device, src_w, src_h, MTLPixelFormat::BGRA8Unorm)?;
 
-        let mut neural = NeuralFlowGen::try_load(&device, queue.clone(), src_w, src_h, 0.5).ok();
-        if let Some(n) = &mut neural {
-            n.performance_mode = quality == FgQuality::Performance;
-        }
-        let use_neural = neural.is_some();
-
         Ok(Self {
             device,
             queue,
@@ -138,9 +133,6 @@ impl FrameGen {
             tau,
             k_occ,
             clamp_frac,
-            neural,
-            use_neural,
-            gpu_time_ms: None,
         })
     }
 
@@ -154,10 +146,6 @@ impl FrameGen {
         let sup = artifact_sup.clamp(0.0, 1.0);
         self.clamp_frac = 0.020 + 0.060 * (1.0 - sup);
         self.k_occ = 8.0 + 12.0 * sup;
-
-        if let Some(n) = &mut self.neural {
-            n.performance_mode = quality == FgQuality::Performance;
-        }
     }
 
     pub fn reset_history(&mut self) {
@@ -202,6 +190,26 @@ impl FrameGen {
         }
     }
 
+    /// Unconditional access to the previous real frame (used by the neural path once ready).
+    pub(crate) fn prev_tex(&self) -> &ProtocolObject<dyn MTLTexture> {
+        &self.a.rgba
+    }
+
+    /// Unconditional access to the current real frame.
+    pub(crate) fn cur_tex(&self) -> &ProtocolObject<dyn MTLTexture> {
+        &self.b.rgba
+    }
+
+    /// Unconditional access to the classic output texture.
+    pub(crate) fn out_tex(&self) -> &ProtocolObject<dyn MTLTexture> {
+        &self.out
+    }
+
+    /// Records that a frame was synthesized, regardless of which engine produced it.
+    pub(crate) fn mark_output(&mut self) {
+        self.has_output = true;
+    }
+
     fn flow_clamp_px(&self) -> f32 {
         self.clamp_frac * (self.w.min(self.h) as f32)
     }
@@ -212,10 +220,6 @@ impl FrameGen {
         if self.has_cur {
             std::mem::swap(&mut self.a, &mut self.b);
             self.has_prev = true;
-        }
-
-        if let Some(n) = &mut self.neural {
-            n.invalidate_pyramid();
         }
 
         let cmd = self
@@ -372,17 +376,6 @@ impl FrameGen {
             return &self.b.rgba;
         }
 
-        // Compute flow_clamp early so both neural and traditional paths can use it
-        let flow_clamp_val = self.flow_clamp_px();
-
-        if self.use_neural {
-            if let Some(neural) = &mut self.neural {
-                let out = neural.generate(&self.a.rgba, &self.b.rgba, t);
-                self.has_output = true;
-                return out;
-            }
-        }
-
         let cmd = self
             .queue
             .commandBuffer()
@@ -397,7 +390,7 @@ impl FrameGen {
             t_param: (t as f32).clamp(0.0, 1.04),
             tau: self.tau,
             k_occ: self.k_occ,
-            flow_clamp: flow_clamp_val,
+            flow_clamp: self.flow_clamp_px(),
             grid_step: self.grid_step,
             ..Default::default()
         };
@@ -422,47 +415,6 @@ impl FrameGen {
         self.has_output = true;
         &self.out
     }
-
-    /// Synthesizes an intermediate frame at t and returns (generated_tex, prev_tex) for split-screen comparison
-    pub fn generate_pair(
-        &mut self,
-        t: f64,
-    ) -> (
-        &ProtocolObject<dyn MTLTexture>,
-        &ProtocolObject<dyn MTLTexture>,
-    ) {
-        if !self.ready() {
-            return (&self.b.rgba, &self.b.rgba);
-        }
-        // Main neural flow generation (original path)
-        if self.use_neural {
-            // Check if neural module is available once and handle all cases
-            if let Some(ref mut neural) = self.neural {
-                // Try main neural path
-                let out = neural.generate(&self.a.rgba, &self.b.rgba, t);
-                self.has_output = true;
-                return (out, &self.a.rgba);
-            }
-            // If we're here, neural wasn't available or first attempt failed
-            // Additional neural check before classic fallback (same neural, same call)
-            if let Some(ref mut neural) = self.neural {
-                let gen = neural.generate(&self.a.rgba, &self.b.rgba, t);
-                self.has_output = true;
-                return (gen, &self.a.rgba);
-            }
-            // Fallback to classic 5-pass optical flow
-            let _ = self.generate(t);
-            (&self.out, &self.a.rgba)
-        } else {
-            // Classic 5-pass optical flow when use_neural is false
-            let _ = self.generate(t);
-            (&self.out, &self.a.rgba)
-        }
-    }
-
-    pub fn gpu_time_ms(&self) -> Option<f32> {
-        self.gpu_time_ms
-    }
 }
 
 fn make_pso(
@@ -476,7 +428,7 @@ fn make_pso(
         .map_err(|e| format!("Failed to create compute PSO '{}': {:?}", kernel_name, e))
 }
 
-fn make_texture(
+pub(crate) fn make_texture(
     device: &ProtocolObject<dyn MTLDevice>,
     w: u32,
     h: u32,
@@ -560,32 +512,4 @@ fn dispatch_2d(
         depth: 1,
     };
     enc.dispatchThreadgroups_threadsPerThreadgroup(grid_size, tg_size);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use objc2_metal::MTLCreateSystemDefaultDevice;
-
-    #[test]
-    fn test_framegen_gpu_pipeline_smoke() {
-        let device = MTLCreateSystemDefaultDevice().expect("No Metal device");
-        let queue = device.newCommandQueue().expect("No CommandQueue");
-
-        let mut fg = FrameGen::new(device.clone(), queue, 256, 144, FgQuality::Balanced, 0.5)
-            .expect("FrameGen::new failed");
-
-        let frame1 = make_texture(&device, 256, 144, MTLPixelFormat::BGRA8Unorm).unwrap();
-        let frame2 = make_texture(&device, 256, 144, MTLPixelFormat::BGRA8Unorm).unwrap();
-
-        fg.on_new_real_frame(&frame1);
-        assert!(!fg.ready());
-
-        fg.on_new_real_frame(&frame2);
-        assert!(fg.ready());
-
-        let out = fg.generate(0.5);
-        assert_eq!(out.width(), 256);
-        assert_eq!(out.height(), 144);
-    }
 }

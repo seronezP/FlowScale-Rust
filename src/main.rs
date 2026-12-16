@@ -7,6 +7,7 @@ pub mod presenter;
 pub mod settings;
 pub mod shaders;
 pub mod telemetry;
+pub mod window_picker;
 
 use std::time::Instant;
 
@@ -109,42 +110,9 @@ impl ApplicationHandler for FlowScaleApp {
             return;
         }
 
-        let windows = ScreenCapture::list_windows().expect("Failed to list macOS windows");
-
-        println!("=== Available Windows ===");
-        for (i, (_, info)) in windows.iter().enumerate() {
-            println!(
-                "[{}] ID={} | {} — '{}' ({}x{} at {:.0},{:.0})",
-                i,
-                info.window_id,
-                info.app_name,
-                info.title,
-                info.width,
-                info.height,
-                info.x,
-                info.y
-            );
-        }
-
-        let filter = self.filter_arg.as_deref().map(|s| s.to_lowercase());
-        let (target_win, target_info) = windows
-            .into_iter()
-            .find(|(_, info)| {
-                if matches!(
-                    info.app_name.as_str(),
-                    "flowscale-macos" | "Finder" | "Zed" | "Terminal" | "Spotlight" | "Dock" | "Window Server" | "Центр уведомлений" | "Control Center"
-                ) || info.width < 300 || info.height < 200 {
-                    return false;
-                }
-                if let Some(ref f) = filter {
-                    info.app_name.to_lowercase().contains(f)
-                        || info.title.to_lowercase().contains(f)
-                        || info.window_id.to_string() == *f
-                } else {
-                    true
-                }
-            })
-            .expect("No suitable target window found");
+        let (target_win, target_info) =
+            window_picker::select_target_window(self.filter_arg.as_deref())
+                .expect("No suitable target window found");
         let label = format!("{} — {}", target_info.app_name, target_info.title);
         self.target_window_id = target_info.window_id;
         self.target_pid = target_info.owner_pid;
