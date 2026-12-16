@@ -64,9 +64,34 @@ objc2-screen-capture-kit = { version = "0.3", features = [
 ] }
 
 # CoreMedia / CoreVideo / IOSurface для zero-copy передачи кадров из SCStream в MTLTexture
-objc2-core-media = { version = "0.3", features = ["CMSampleBuffer"] }
-objc2-core-video = { version = "0.3", features = ["CVPixelBuffer", "CVMetalTexture", "CVMetalTextureCache"] }
+objc2-core-foundation = { version = "0.3", features = ["CFArray", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-media = { version = "0.3", features = ["CMSampleBuffer", "CMTime"] }
+objc2-core-video = { version = "0.3", features = [
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVReturn",
+    "CVPixelBuffer",
+    "CVPixelBufferIOSurface",
+    "CVPixelBufferPool",
+    "CVMetalTexture",
+    "CVMetalTextureCache",
+] }
 objc2-io-surface = { version = "0.3", features = ["IOSurfaceRef"] }
+
+# VideoToolbox (VTFrameProcessor low-latency frame interpolation)
+objc2-video-toolbox = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2",
+    "objc2-foundation",
+    "objc2-core-media",
+    "objc2-core-video",
+    "objc2-metal",
+    "VTFrameProcessor",
+    "VTFrameProcessorConfiguration",
+    "VTFrameProcessorFrame",
+    "VTFrameProcessorParameters",
+    "VTFrameProcessor_LowLatencyFrameInterpolation",
+] }
 
 # Окно и управление
 winit = "0.30"

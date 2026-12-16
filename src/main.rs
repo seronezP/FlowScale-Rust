@@ -20,7 +20,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
-use crate::app::settings::{FgMode, FgQuality, Settings, UpscaleMode};
+use crate::app::settings::{EngineKind, FgMode, FgQuality, Settings, UpscaleMode};
 use crate::app::telemetry::Telemetry;
 use crate::capture::window_picker;
 use crate::capture::{ScreenCapture, WindowInfo};
@@ -45,7 +45,7 @@ struct FlowScaleApp {
     presenter: Option<Presenter>,
     capture: Option<ScreenCapture>,
     framegen: Option<FrameGen>,
-    use_neural: bool,
+    engine: EngineKind,
     pacer: PacerMath,
     start_time: Instant,
     stats: Telemetry,
@@ -73,7 +73,7 @@ impl FlowScaleApp {
             presenter: None,
             capture: None,
             framegen: None,
-            use_neural: true,
+            engine: EngineKind::Vt,
             pacer: PacerMath::new(clamp_max, factor),
             start_time: Instant::now(),
             stats: Telemetry::new(),
@@ -103,10 +103,23 @@ impl FlowScaleApp {
         self.rebuild_pacer();
     }
 
-    fn toggle_neural(&mut self) {
-        self.use_neural = !self.use_neural;
-        if let Some(fg) = &mut self.framegen {
-            fg.use_neural = self.use_neural;
+    fn cycle_engine(&mut self) {
+        self.engine = if let Some(fg) = &mut self.framegen {
+            fg.cycle_engine()
+        } else {
+            self.engine.next()
+        };
+    }
+
+    /// True when the selected engine is unavailable and CLASSIC is running
+    /// internally (used for the `VT*` / `NEURAL*` Control Panel badge).
+    fn engine_fallback(&self) -> bool {
+        match &self.framegen {
+            Some(fg) => fg.is_fallback(),
+            None => {
+                self.engine == EngineKind::Vt
+                    && !crate::framegen::videotoolbox::VtFrameGen::is_supported()
+            }
         }
     }
 
@@ -131,6 +144,9 @@ impl FlowScaleApp {
                 self.settings.fg_quality,
                 self.settings.artifact_suppression,
             );
+        }
+        if let Some(presenter) = &mut self.presenter {
+            presenter.set_quality(self.settings.fg_quality);
         }
     }
 
@@ -234,16 +250,20 @@ impl FlowScaleApp {
                 self.settings.fg_mode = mode;
                 self.rebuild_pacer();
             }
-            PanelAction::SetUseNeural(use_neural) => {
-                self.use_neural = use_neural;
-                if let Some(fg) = &mut self.framegen {
-                    fg.use_neural = use_neural;
-                }
+            PanelAction::SetEngine(engine) => {
+                self.engine = if let Some(fg) = &mut self.framegen {
+                    fg.set_engine(engine)
+                } else {
+                    engine
+                };
             }
             PanelAction::SetQuality(quality) => {
                 self.settings.fg_quality = quality;
                 if let Some(fg) = &mut self.framegen {
                     fg.apply_settings(quality, self.settings.artifact_suppression);
+                }
+                if let Some(presenter) = &mut self.presenter {
+                    presenter.set_quality(quality);
                 }
             }
             PanelAction::SetFullscreenScale(fullscreen) => {
@@ -322,10 +342,7 @@ impl FlowScaleApp {
                 return;
             }
         };
-        if !self.use_neural {
-            framegen.use_neural = false;
-        }
-        self.use_neural = framegen.use_neural;
+        self.engine = framegen.set_engine(self.engine);
 
         let capture = match ScreenCapture::start(device, target_win, pixel_w, pixel_h, 60) {
             Ok(cap) => cap,
@@ -375,7 +392,8 @@ impl FlowScaleApp {
             &panel,
             false,
             &self.settings,
-            self.use_neural,
+            self.engine,
+            self.engine_fallback(),
             None,
             true,
         );
@@ -415,7 +433,8 @@ impl FlowScaleApp {
                 &panel,
                 true,
                 &self.settings,
-                self.use_neural,
+                self.engine,
+                self.engine_fallback(),
                 None,
                 false,
             );
@@ -459,8 +478,12 @@ impl ApplicationHandler for FlowScaleApp {
 
         let device = MTLCreateSystemDefaultDevice().expect("No Metal device");
         let queue = device.newCommandQueue().expect("No Metal command queue");
-        let presenter = Presenter::new(&overlay_window, &device, queue.clone())
+        let mut presenter = Presenter::new(&overlay_window, &device, queue.clone())
             .expect("Failed to init Presenter");
+        presenter.set_quality(self.settings.fg_quality);
+
+        // Log runtime VideoToolbox low-latency FI availability once at startup.
+        let _ = crate::framegen::log_vt_support();
 
         overlay::start_global_hotkeys();
         panel_window.request_redraw();
@@ -494,7 +517,7 @@ impl ApplicationHandler for FlowScaleApp {
                         self.toggle_capture_from_f6();
                     }
                     Key::Named(NamedKey::F7) => self.cycle_mode(),
-                    Key::Named(NamedKey::F8) => self.toggle_neural(),
+                    Key::Named(NamedKey::F8) => self.cycle_engine(),
                     Key::Named(NamedKey::F9) => self.cycle_quality(),
                     Key::Named(NamedKey::F10) => {
                         self.split_screen = !self.split_screen;
@@ -531,7 +554,7 @@ impl ApplicationHandler for FlowScaleApp {
                     match hk {
                         overlay::GlobalHotkey::ToggleOverlay => self.toggle_capture_from_f6(),
                         overlay::GlobalHotkey::CycleMode => self.cycle_mode(),
-                        overlay::GlobalHotkey::ToggleNeural => self.toggle_neural(),
+                        overlay::GlobalHotkey::ToggleNeural => self.cycle_engine(),
                         overlay::GlobalHotkey::CycleQuality => self.cycle_quality(),
                         overlay::GlobalHotkey::ToggleSplit => {
                             self.split_screen = !self.split_screen;
@@ -558,7 +581,8 @@ impl ApplicationHandler for FlowScaleApp {
                         panel,
                         self.capture.is_none(),
                         &self.settings,
-                        self.use_neural,
+                        self.engine,
+                        self.engine_fallback(),
                         self.countdown_secs(),
                         self.capture.is_some(),
                     )
@@ -618,8 +642,9 @@ impl ApplicationHandler for FlowScaleApp {
                         let gen_start = Instant::now();
                         let tex = fg.generate(decision.t);
                         let gen_duration = gen_start.elapsed();
-                        presenter.present(tex, tex, split_x, true, use_lanczos);
-                        self.stats.record_generated(gen_duration);
+                        if presenter.present(tex, tex, split_x, true, use_lanczos) {
+                            self.stats.record_generated(gen_duration);
+                        }
                     }
                 }
 
@@ -649,22 +674,25 @@ impl ApplicationHandler for FlowScaleApp {
                 match decision.kind {
                     TickKind::Real => {
                         if let Some(tex) = fg.previous_frame() {
-                            presenter.present(tex, tex, split_x, false, use_lanczos);
-                            self.stats.record_real();
+                            if presenter.present(tex, tex, split_x, false, use_lanczos) {
+                                self.stats.record_real();
+                            }
                         }
                     }
                     TickKind::Current => {
                         if let Some(tex) = fg.current_frame() {
-                            presenter.present(tex, tex, split_x, false, use_lanczos);
-                            self.stats.record_real();
+                            if presenter.present(tex, tex, split_x, false, use_lanczos) {
+                                self.stats.record_real();
+                            }
                         }
                     }
                     TickKind::Generated => {
                         let gen_start = Instant::now();
                         let tex = fg.generate(decision.t);
                         let gen_duration = gen_start.elapsed();
-                        presenter.present(tex, tex, split_x, true, use_lanczos);
-                        self.stats.record_generated(gen_duration);
+                        if presenter.present(tex, tex, split_x, true, use_lanczos) {
+                            self.stats.record_generated(gen_duration);
+                        }
                     }
                     TickKind::Skip => {
                         // Never sleep while captured frames are queued; drain them
@@ -677,7 +705,8 @@ impl ApplicationHandler for FlowScaleApp {
 
                 if let Some(hud_str) = self.stats.tick_hud(
                     self.settings.fg_mode.name(),
-                    fg.use_neural,
+                    fg.engine,
+                    fg.is_fallback(),
                     self.settings.fg_quality.name(),
                     self.cap_30fps,
                     self.split_screen,

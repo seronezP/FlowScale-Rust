@@ -64,6 +64,8 @@ fn shader_files_are_grouped_by_domain() {
         "classic/warp_blend.metal",
         "neural/neural_flow.metal",
         "neural/neural_warp.metal",
+        "vt/bgra_to_nv12.metal",
+        "vt/nv12_to_bgra.metal",
     ];
     let base = shader_dir();
     for rel in expected {
@@ -89,6 +91,7 @@ fn repository_domain_layout_is_present() {
         "src/framegen/mod.rs",
         "src/framegen/classic.rs",
         "src/framegen/pacer.rs",
+        "src/framegen/videotoolbox.rs",
         "docs/ARCHITECTURE.md",
         "docs/README_CPP.md",
         "tests/smoke.rs",

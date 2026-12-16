@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use crate::app::settings::EngineKind;
+
 /// Interval between HUD refreshes, in seconds.
 const HUD_INTERVAL_SECS: f64 = 0.5;
 
@@ -55,10 +57,12 @@ impl Telemetry {
 
     /// Returns a formatted HUD string at most once every 0.5s, or `None` while
     /// the current measurement window is still open.
+    #[allow(clippy::too_many_arguments)]
     pub fn tick_hud(
         &mut self,
         mode_name: &str,
-        use_neural: bool,
+        engine: EngineKind,
+        engine_fallback: bool,
         quality_name: &str,
         cap_30fps: bool,
         split_screen: bool,
@@ -84,10 +88,10 @@ impl Telemetry {
             self.smoothed_gen_ms * (1.0 - GEN_MS_SMOOTHING) + window_gen_ms * GEN_MS_SMOOTHING
         };
 
-        let engine_tag = if use_neural { "NEURAL" } else { "CLASSIC" };
+        let engine_tag = engine.badge(engine_fallback);
         let cap_tag = if cap_30fps { "30cap" } else { "uncap" };
         let split_tag = if split_screen { " | SPLIT" } else { "" };
-        let mfx_tag = if metalfx_active { " | [MFX]" } else { "" };
+        let mfx_tag = if metalfx_active { " | MFX" } else { "" };
 
         let hud_str = format!(
             "FlowScale [{} | {} | {}{}] | {}{}\nFPS: {:.1} -> {:.1} (+{:.1} gen) | GPU: {:.1}ms | F6: Overlay | F7: Mode | F8: Engine | F9: Qual | F10: Split | F11: 30cap",
@@ -137,5 +141,43 @@ mod tests {
         // An older total is ignored rather than subtracting frames.
         stats.sync_source_frames(12);
         assert_eq!(stats.source_frames, 17);
+    }
+
+    #[test]
+    fn test_hud_engine_badge_shows_vt_fallback_marker() {
+        let mut stats = Telemetry::new();
+        stats.last_update = Instant::now() - Duration::from_secs(1);
+        let hud = stats
+            .tick_hud(
+                "x2",
+                EngineKind::Vt,
+                true,
+                "Performance",
+                false,
+                false,
+                false,
+            )
+            .expect("hud due");
+        assert!(
+            hud.contains("[x2 | VT* | Performance]"),
+            "expected VT* fallback badge in HUD, got: {hud}"
+        );
+
+        stats.last_update = Instant::now() - Duration::from_secs(1);
+        let hud = stats
+            .tick_hud(
+                "x2",
+                EngineKind::Vt,
+                false,
+                "Performance",
+                false,
+                false,
+                false,
+            )
+            .expect("hud due");
+        assert!(
+            hud.contains("[x2 | VT | Performance]"),
+            "expected VT badge in HUD, got: {hud}"
+        );
     }
 }

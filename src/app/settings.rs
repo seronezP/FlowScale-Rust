@@ -54,6 +54,56 @@ impl FgQuality {
     }
 }
 
+/// Frame-generation engine selected by the user (F8 / Control Panel).
+///
+/// F8 cycles `VT -> CLASSIC -> NEURAL`. `VT` maps to Apple's VideoToolbox
+/// low-latency frame interpolation processor (`APPLE_VT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EngineKind {
+    Vt,
+    Classic,
+    Neural,
+}
+
+/// Stage 2 terminology alias for [`EngineKind`].
+pub type EngineMode = EngineKind;
+
+impl EngineKind {
+    /// Alias matching `EngineMode::VideoToolbox`; the HUD tag is `"VT"`.
+    #[allow(non_upper_case_globals)]
+    pub const VideoToolbox: Self = Self::Vt;
+
+    /// Short HUD tag.
+    pub fn name(self) -> &'static str {
+        match self {
+            EngineKind::Vt => "VT",
+            EngineKind::Classic => "CLASSIC",
+            EngineKind::Neural => "NEURAL",
+        }
+    }
+
+    /// HUD badge: `VT*` (or `NEURAL*`) marks an engine that is selected in the
+    /// UI but is falling back internally to CLASSIC (e.g. VT on older macOS).
+    pub fn badge(self, fallback_to_classic: bool) -> &'static str {
+        match self {
+            EngineKind::Vt if fallback_to_classic => "VT*",
+            EngineKind::Vt => "VT",
+            EngineKind::Classic => "CLASSIC",
+            EngineKind::Neural if fallback_to_classic => "NEURAL*",
+            EngineKind::Neural => "NEURAL",
+        }
+    }
+
+    /// Next engine in the F8 cycle order: VT -> CLASSIC -> NEURAL -> VT.
+    pub fn next(self) -> Self {
+        match self {
+            EngineKind::Vt => EngineKind::Classic,
+            EngineKind::Classic => EngineKind::Neural,
+            EngineKind::Neural => EngineKind::Vt,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PresentMode {
     VSync,
@@ -121,5 +171,31 @@ impl Settings {
 
     pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_engine_mode_cycle_order() {
+        assert_eq!(EngineMode::VideoToolbox, EngineKind::Vt);
+        assert_eq!(EngineMode::VideoToolbox.name(), "VT");
+        assert_eq!(EngineKind::Classic.name(), "CLASSIC");
+        assert_eq!(EngineKind::Neural.name(), "NEURAL");
+
+        assert_eq!(EngineKind::Vt.next(), EngineKind::Classic);
+        assert_eq!(EngineKind::Classic.next(), EngineKind::Neural);
+        assert_eq!(EngineKind::Neural.next(), EngineKind::Vt);
+    }
+
+    #[test]
+    fn test_engine_badge_fallback_marker() {
+        assert_eq!(EngineKind::Vt.badge(false), "VT");
+        assert_eq!(EngineKind::Vt.badge(true), "VT*");
+        assert_eq!(EngineKind::Classic.badge(false), "CLASSIC");
+        assert_eq!(EngineKind::Neural.badge(false), "NEURAL");
+        assert_eq!(EngineKind::Neural.badge(true), "NEURAL*");
     }
 }

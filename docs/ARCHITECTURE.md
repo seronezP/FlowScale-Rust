@@ -12,7 +12,10 @@ ScreenCaptureKit (SCStream)
   └─ CMSampleBuffer -> IOSurfaceRef (zero-copy)
        └─ MTLTexture (BGRA8Unorm)                       src/capture/stream.rs
             │
-            ├─ [NEURAL]  FlowMaskLite FP16 5-scale net  src/neural/
+            ├─ [VT] Apple VideoToolbox low-latency frame interpolation
+            │       BGRA -> 420v (bgra_to_nv12) -> VTFrameProcessor
+            │       -> 420v -> BGRA (nv12_to_bgra)      src/framegen/videotoolbox.rs
+            ├─ [NEURAL] FlowMaskLite FP16 5-scale net   src/neural/
             │            (neural_flow.metal + neural_warp.metal)
             ├─ [CLASSIC] 5-pass optical flow            src/framegen/classic.rs
             │            (rgba_to_y -> downsample2x ->
@@ -40,8 +43,8 @@ src/
 ├── main.rs                 winit 0.30 event loop + Idle/Countdown/Active state machine
 ├── app/
 │   ├── mod.rs
-│   ├── settings.rs         Settings, FgMode, FgQuality, PresentMode, UpscaleMode
-│   └── telemetry.rs        Frame counters + 0.5s HUD formatter (`[MFX]`, `[NEURAL]`/`[CLASSIC]`)
+│   ├── settings.rs         Settings, EngineKind (VT/CLASSIC/NEURAL), FgMode, FgQuality, PresentMode, UpscaleMode
+│   └── telemetry.rs        Frame counters + 0.5s HUD formatter (`[VT]`/`[NEURAL]`/`[CLASSIC]`, `[MFX]`)
 ├── capture/
 │   ├── mod.rs
 │   ├── stream.rs           ScreenCaptureKit SCStream zero-copy capture (`ScreenCapture`, `WindowInfo`)
@@ -51,8 +54,9 @@ src/
 │   ├── presenter.rs        CAMetalLayer presentation, aspect-fit viewport, Lanczos-3 fallback
 │   └── metalfx.rs          MTLFXSpatialScaler descriptor/factory/state + encode wrapper
 ├── framegen/
-│   ├── mod.rs              FrameGen orchestrator (engine selection, generate/generate_pair)
+│   ├── mod.rs              FrameGen orchestrator (VT/CLASSIC/NEURAL selection, fallbacks, generate)
 │   ├── classic.rs          ClassicFlowGen 5-pass Metal optical flow
+│   ├── videotoolbox.rs     VtFrameGen VideoToolbox low-latency interpolation (420v pools + Metal conversion)
 │   └── pacer.rs            PacerMath frame pacing scheduler
 ├── neural/
 │   ├── mod.rs
@@ -76,9 +80,12 @@ src/
     │   ├── flow_coarse.metal
     │   ├── flow_refine.metal
     │   └── warp_blend.metal
-    └── neural/
-        ├── neural_flow.metal
-        └── neural_warp.metal
+    ├── neural/
+    │   ├── neural_flow.metal
+    │   └── neural_warp.metal
+    └── vt/
+        ├── bgra_to_nv12.metal  BGRA8Unorm -> 420v (BT.709 video range NV12)
+        └── nv12_to_bgra.metal  420v -> BGRA8Unorm for presentation
 ```
 
 ## Domains
@@ -100,10 +107,13 @@ window, or the first match for an optional CLI filter).
 `presenter.rs` manages the `CAMetalLayer`, keeps its frame in sync with the
 hosting `NSView` bounds, computes the aspect-fitted viewport, and encodes the
 final render pass. When the capture texture differs from the viewport size it
-first tries MetalFX Spatial; if MetalFX is unsupported, the scaler cannot be
-created, or magnification exceeds 2x per axis, it falls back to the Lanczos-3
-compute kernel. Split-screen preserves the left side as raw bilinear `orig_tex`
-and the right side as the upscaled/generated result.
+first tries MetalFX Spatial; under the `Quality` preset MetalFX Spatial also
+runs at 1:1 to provide its sharpening pass (so split-screen F10 shows the
+difference). If MetalFX is unsupported, the scaler cannot be created, or
+magnification exceeds 2x per axis, it falls back to the Lanczos-3 compute
+kernel. Split-screen preserves the left side as raw bilinear `orig_tex` and the
+right side as the upscaled/generated result. Once per active geometry the
+presenter logs `[MFX] active: in=(WxH) out=(WxH)`.
 
 `metalfx.rs` encapsulates `MTLFXSpatialScaler` creation and encoding:
 - `supports_metalfx()` caches the device support check.
@@ -118,10 +128,21 @@ and the right side as the upscaled/generated result.
   `[Presenter] MetalFX Spatial initialized (WxH -> WxH)`.
 
 ### `framegen/`
-`FrameGen` owns the selected engine (`NeuralFlowGen` when available, otherwise
-`ClassicFlowGen`), exposes the `use_neural` toggle, and generates interpolated
-frames. `pacer.rs` emits `Real`, `Generated(t)`, `Current`, or `Skip` pacing
-decisions to keep output cadence steady under capture jitter.
+`FrameGen` owns the selected engine (`EngineKind`: `VT` -> `CLASSIC` ->
+`NEURAL` on F8) and generates interpolated frames. `VT` is always the default
+selection and F8 always cycles all three modes. If
+`VTLowLatencyFrameInterpolationConfiguration::isSupported()` is false (older
+macOS) or the VT processor cannot be created, `FrameGen` logs the reason and
+falls back internally to `CLASSIC` while keeping `VT` selected in the UI with
+the `VT*` HUD/Control Panel badge. Runtime interpolation failures switch the
+backend to `CLASSIC` the same way without losing the selected mode.
+`videotoolbox.rs` (`VtFrameGen`) runs the low-latency
+`VTFrameProcessor` session on pooled IOSurface-backed 420v `CVPixelBuffer`s,
+converting BGRA <-> 420v on the GPU with `CVMetalTextureCache` zero-copy plane
+mappings and passing the snapped interpolation phase (`numberOfInterpolatedFrames
+= 3`, 1/8 grid) to `processWithParameters:error:`. `pacer.rs` emits `Real`,
+`Generated(t)`, `Current`, or `Skip` pacing decisions to keep output cadence
+steady under capture jitter.
 
 ### `neural/`
 Native Metal FP16 (`half4`) inference for the 5-scale `FlowMaskLite` network,

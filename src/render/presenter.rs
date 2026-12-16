@@ -19,6 +19,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use super::metalfx::{self, MetalFxScaler};
+use crate::app::settings::FgQuality;
 use crate::shaders::{
     compile_kernel, compile_library, FgCb, LANCZOS3_KERNEL, LANCZOS3_SHADER, PRESENT_SHADER,
 };
@@ -57,6 +58,11 @@ pub struct Presenter {
     metalfx_failed: Option<(u32, u32, u32, u32, MTLPixelFormat)>,
     /// `true` when the most recent frame was upscaled by MetalFX Spatial.
     metalfx_active: bool,
+    /// Last geometry for which `[MFX] active ...` was logged.
+    metalfx_logged: Option<(u32, u32, u32, u32)>,
+    /// Current frame-generation quality preset. The `Quality` preset runs
+    /// MetalFX Spatial even at 1:1 to apply its spatial sharpening pass.
+    fg_quality: FgQuality,
     drawable_w: Cell<u32>,
     drawable_h: Cell<u32>,
     /// Last `NSView::bounds` size (points) applied to the layer frame.
@@ -194,6 +200,8 @@ impl Presenter {
             metalfx_supported: None,
             metalfx_failed: None,
             metalfx_active: false,
+            metalfx_logged: None,
+            fg_quality: FgQuality::Performance,
             drawable_w: Cell::new(w),
             drawable_h: Cell::new(h),
             layer_frame_size: Cell::new((0.0, 0.0)),
@@ -308,6 +316,12 @@ impl Presenter {
         self.metalfx_active
     }
 
+    /// Updates the quality preset used to decide whether MetalFX Spatial runs
+    /// at 1:1 (Quality preset sharpens even without magnification).
+    pub fn set_quality(&mut self, quality: FgQuality) {
+        self.fg_quality = quality;
+    }
+
     /// Sets whether fullscreen scaling is active. When `true`, `present` always
     /// fills the entire drawable with zero side margins (no black bars).
     pub fn set_fullscreen_scale(&mut self, fs: bool) {
@@ -321,14 +335,14 @@ impl Presenter {
         split_x: f32,
         is_generated: bool,
         use_lanczos: bool,
-    ) {
+    ) -> bool {
         let _ = use_lanczos;
         // Change-gated: `sync_layer_frame` returns immediately unless the
         // hosting view bounds actually moved, so it never re-issues `setFrame`
         // (and therefore never forces a drawable reallocation) per frame.
         self.sync_layer_frame();
         let Some(drawable) = self.layer.nextDrawable() else {
-            return;
+            return false;
         };
 
         // Query the actual drawable texture size and keep our tracked dimensions
@@ -337,7 +351,7 @@ impl Presenter {
         let out_w = dst_tex.width() as u32;
         let out_h = dst_tex.height() as u32;
         if out_w == 0 || out_h == 0 {
-            return;
+            return false;
         }
 
         // Only bookkeeping here: never allocate from the drawable dimensions.
@@ -387,10 +401,21 @@ impl Presenter {
         // <= 2200px) must be upscaled into the viewport-sized target. MetalFX
         // Spatial is the primary path; Lanczos-3 is the fallback.
         let needs_upscale = tex_w != vp_w || tex_h != vp_h;
+        let quality_sharpen = self.fg_quality == FgQuality::Quality;
         let src_format = tex.pixelFormat();
-        let use_metalfx = needs_upscale
+        let use_metalfx = (needs_upscale || quality_sharpen)
             && self.ensure_metalfx_scaler(tex_w, tex_h, vp_w, vp_h, src_format);
         let use_lanczos = needs_upscale && !use_metalfx;
+        if use_metalfx {
+            let key = (tex_w, tex_h, vp_w, vp_h);
+            if self.metalfx_logged != Some(key) {
+                eprintln!(
+                    "[MFX] active: in=({}x{}) out=({}x{})",
+                    tex_w, tex_h, vp_w, vp_h
+                );
+                self.metalfx_logged = Some(key);
+            }
+        }
         if use_lanczos {
             let needs_realloc = self.lanczos_tex.as_ref().is_none_or(|up| {
                 up.width() as u32 != vp_w || up.height() as u32 != vp_h
@@ -513,5 +538,6 @@ impl Presenter {
             ProtocolObject::from_ref(&*drawable);
         cmd.presentDrawable(drawable_proto);
         cmd.commit();
+        true
     }
 }

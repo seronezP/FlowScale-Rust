@@ -33,6 +33,10 @@ pub const NEURAL_FLOW_SHADER: &str = include_str!("neural/neural_flow.metal");
 pub const NEURAL_FLOW_KERNEL: &str = "neural_flow";
 pub const NEURAL_WARP_SHADER: &str = include_str!("neural/neural_warp.metal");
 pub const NEURAL_WARP_KERNEL: &str = "neural_warp";
+pub const BGRA_TO_NV12_SHADER: &str = include_str!("vt/bgra_to_nv12.metal");
+pub const BGRA_TO_NV12_KERNEL: &str = "bgra_to_nv12";
+pub const NV12_TO_BGRA_SHADER: &str = include_str!("vt/nv12_to_bgra.metal");
+pub const NV12_TO_BGRA_KERNEL: &str = "nv12_to_bgra";
 
 pub const LANCZOS3_KERNEL: &str = "lanczos3_upscale";
 
@@ -113,6 +117,10 @@ mod tests {
             .expect("Failed to compile neural_flow");
         let _neural_warp_func = compile_kernel(&device, NEURAL_WARP_SHADER, NEURAL_WARP_KERNEL)
             .expect("Failed to compile neural_warp");
+        let _bgra_to_nv12_func = compile_kernel(&device, BGRA_TO_NV12_SHADER, BGRA_TO_NV12_KERNEL)
+            .expect("Failed to compile bgra_to_nv12");
+        let _nv12_to_bgra_func = compile_kernel(&device, NV12_TO_BGRA_SHADER, NV12_TO_BGRA_KERNEL)
+            .expect("Failed to compile nv12_to_bgra");
 
         // Check for kernel functions
         assert_eq!(

@@ -131,6 +131,50 @@ mod tests {
     /// Encodes a 640x360 -> 1280x720 MetalFX Spatial upscale on the default
     /// Metal device and verifies the command buffer completes without errors
     /// (run with `MTL_DEBUG_LAYER=1` to surface API validation failures).
+    /// Ensures the spatial scaler can also run at 1:1 (Quality preset
+    /// sharpening pass) when the device supports it.
+    #[test]
+    fn metalfx_spatial_scaler_accepts_1x_geometry() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            eprintln!("No Metal device available; skipping MetalFX test");
+            return;
+        };
+        if !supports_metalfx(&device) {
+            eprintln!("MetalFX Spatial unsupported on this device; skipping");
+            return;
+        }
+        let format = MTLPixelFormat::BGRA8Unorm;
+        let scaler = create_metalfx_scaler(&device, 640, 360, 640, 360, format);
+        assert!(
+            scaler.is_some(),
+            "MetalFX Spatial rejected 1:1 geometry 640x360 -> 640x360"
+        );
+        let Some(queue) = device.newCommandQueue() else {
+            panic!("Failed to create Metal command queue");
+        };
+        let color_desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                format, 640, 360, false,
+            )
+        };
+        color_desc.setUsage(MTLTextureUsage::ShaderRead);
+        color_desc.setStorageMode(MTLStorageMode::Private);
+        let color_tex = device
+            .newTextureWithDescriptor(&color_desc)
+            .expect("Failed to create MetalFX input texture");
+        let mfx = scaler.unwrap();
+        let cmd = queue.commandBuffer().expect("command buffer");
+        mfx.encode(&cmd, &color_tex, 640, 360);
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        assert_eq!(
+            cmd.status(),
+            MTLCommandBufferStatus::Completed,
+            "MetalFX 1:1 encode failed: {:?}",
+            cmd.error()
+        );
+    }
+
     #[test]
     fn metalfx_spatial_scaler_encodes_640x360_to_1280x720() {
         let Some(device) = MTLCreateSystemDefaultDevice() else {

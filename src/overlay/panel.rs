@@ -13,7 +13,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-use crate::app::settings::{FgMode, FgQuality, Settings};
+use crate::app::settings::{EngineKind, FgMode, FgQuality, Settings};
 
 const PANEL_WIDTH: f64 = 420.0;
 const PANEL_HEIGHT: f64 = 340.0;
@@ -22,7 +22,7 @@ const PANEL_HEIGHT: f64 = 340.0;
 pub enum PanelAction {
     ToggleCapture,
     SetFgMode(FgMode),
-    SetUseNeural(bool),
+    SetEngine(EngineKind),
     SetQuality(FgQuality),
     SetFullscreenScale(bool),
 }
@@ -36,6 +36,7 @@ struct PanelHandles {
     scaling_popup: usize,
     action_button: usize,
     last_button_title: String,
+    last_vt_label: String,
     last_mode: isize,
     last_engine: isize,
     last_quality: isize,
@@ -165,7 +166,12 @@ unsafe fn build_panel(ns_view: *mut AnyObject) -> PanelHandles {
         ),
         (
             "Engine",
-            ["NEURAL (FlowMaskLite)", "CLASSIC (Optical Flow)", "", ""],
+            [
+                "VT (Apple VideoToolbox)",
+                "CLASSIC (Optical Flow)",
+                "NEURAL (FlowMaskLite)",
+                "",
+            ],
             202.0,
         ),
         (
@@ -215,6 +221,7 @@ unsafe fn build_panel(ns_view: *mut AnyObject) -> PanelHandles {
         scaling_popup: popups[3] as usize,
         action_button: action_button as usize,
         last_button_title: "Scale (5s) [F6]".to_string(),
+        last_vt_label: "VT (Apple VideoToolbox)".to_string(),
         last_mode: 0,
         last_engine: 0,
         last_quality: 0,
@@ -226,6 +233,20 @@ unsafe fn build_panel(ns_view: *mut AnyObject) -> PanelHandles {
 unsafe fn popup_index(popup: usize) -> isize {
     let p = popup as *mut AnyObject;
     msg_send![p, indexOfSelectedItem]
+}
+
+unsafe fn set_popup_item_title(popup: usize, idx: isize, title: &str) {
+    let p = popup as *mut AnyObject;
+    let menu: *mut AnyObject = msg_send![p, menu];
+    if menu.is_null() {
+        return;
+    }
+    let item: *mut AnyObject = msg_send![menu, itemAtIndex: idx];
+    if item.is_null() {
+        return;
+    }
+    let ns_title = NSString::from_str(title);
+    let _: () = msg_send![item, setTitle: &*ns_title];
 }
 
 unsafe fn set_popup_index(popup: usize, idx: isize) {
@@ -255,6 +276,23 @@ fn index_to_mode(idx: isize) -> Option<FgMode> {
     }
 }
 
+fn engine_to_index(engine: EngineKind) -> isize {
+    match engine {
+        EngineKind::Vt => 0,
+        EngineKind::Classic => 1,
+        EngineKind::Neural => 2,
+    }
+}
+
+fn index_to_engine(idx: isize) -> Option<EngineKind> {
+    match idx {
+        0 => Some(EngineKind::Vt),
+        1 => Some(EngineKind::Classic),
+        2 => Some(EngineKind::Neural),
+        _ => None,
+    }
+}
+
 fn quality_to_index(quality: FgQuality) -> isize {
     match quality {
         FgQuality::Performance => 0,
@@ -278,7 +316,8 @@ pub fn sync_control_panel(
     window: &Window,
     visible: bool,
     settings: &Settings,
-    use_neural: bool,
+    engine: EngineKind,
+    engine_fallback: bool,
     countdown_secs: Option<u8>,
     is_capturing: bool,
 ) -> Option<PanelAction> {
@@ -338,12 +377,23 @@ pub fn sync_control_panel(
         }
 
         // --- Engine popup ---
-        let desired_engine: isize = if use_neural { 0 } else { 1 };
+        // Keep VT visible even when the engine falls back internally to
+        // CLASSIC on macOS versions without VideoToolbox low-latency FI.
+        let vt_label = if engine_fallback {
+            "VT* (fallback: CLASSIC)"
+        } else {
+            "VT (Apple VideoToolbox)"
+        };
+        if handles.last_vt_label != vt_label {
+            set_popup_item_title(handles.engine_popup, 0, vt_label);
+            handles.last_vt_label = vt_label.to_string();
+        }
+        let desired_engine = engine_to_index(engine);
         let current_engine = popup_index(handles.engine_popup);
         if current_engine != handles.last_engine {
             handles.last_engine = current_engine;
-            if current_engine == 0 || current_engine == 1 {
-                return Some(PanelAction::SetUseNeural(current_engine == 0));
+            if let Some(engine) = index_to_engine(current_engine) {
+                return Some(PanelAction::SetEngine(engine));
             }
         }
         if current_engine != desired_engine {

@@ -3,5 +3,5 @@
 pub mod settings;
 pub mod telemetry;
 
-pub use settings::{FgMode, FgQuality, PresentMode, Settings, UpscaleMode};
+pub use settings::{EngineKind, FgMode, FgQuality, PresentMode, Settings, UpscaleMode};
 pub use telemetry::Telemetry;

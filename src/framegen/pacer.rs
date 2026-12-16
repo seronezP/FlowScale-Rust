@@ -33,6 +33,7 @@ pub struct PacerMath {
     last_generated_t: f64,
     last_shown_source: f64,
     next_gen_index: i32,
+    generated_in_segment: i32,
     have_frame: bool,
     have_shown_source: bool,
     first_real_pending: bool,
@@ -55,6 +56,7 @@ impl PacerMath {
             last_generated_t: 0.0,
             last_shown_source: 0.0,
             next_gen_index: 1,
+            generated_in_segment: 0,
             have_frame: false,
             have_shown_source: false,
             first_real_pending: false,
@@ -105,6 +107,7 @@ impl PacerMath {
         self.latest_arrival = capture_time;
         self.segment_start = 0.0;
         self.next_gen_index = 1;
+        self.generated_in_segment = 0;
         self.last_generated_t = 0.0;
         self.real_pending = true;
         self.segment_started = false;
@@ -165,6 +168,7 @@ impl PacerMath {
                 // Previous frame was already shown as Current at the end of the prior segment;
                 // emit the first interpolated frame immediately so 60Hz VSync never wastes a tick.
                 self.next_gen_index = 2.min(self.factor);
+                self.generated_in_segment = 1;
                 self.last_generated_t = 1.0 / f64::from(self.factor);
                 // The left endpoint is already on screen, so the matching endpoint
                 // (right frame) should be allowed one slot later instead of waiting
@@ -186,13 +190,18 @@ impl PacerMath {
             return TickDecision::default();
         }
 
-        if self.factor > 1 && !self.endpoint_shown && self.next_gen_index < self.factor {
+        if self.factor > 1
+            && !self.endpoint_shown
+            && self.generated_in_segment < self.factor - 1
+            && self.next_gen_index < self.factor
+        {
             if phase < 1.0 {
                 let threshold = (f64::from(self.next_gen_index) - 0.5) / f64::from(self.factor);
                 if phase + 1e-4 >= threshold {
                     let nearest_slot = ((phase * f64::from(self.factor) + 0.5).floor() as i32)
                         .clamp(self.next_gen_index, self.factor - 1);
                     self.next_gen_index = nearest_slot + 1;
+                    self.generated_in_segment += 1;
                     self.last_generated_t = f64::from(nearest_slot) / f64::from(self.factor);
                     return TickDecision {
                         kind: TickKind::Generated,
@@ -210,6 +219,7 @@ impl PacerMath {
             // slot first and let the endpoint (`Current`) wait for a later tick.
             let pending_t = f64::from(self.next_gen_index) / f64::from(self.factor);
             self.next_gen_index += 1;
+            self.generated_in_segment += 1;
             self.last_generated_t = pending_t;
             return TickDecision {
                 kind: TickKind::Generated,
@@ -238,9 +248,15 @@ impl PacerMath {
             };
         }
 
-        if clamp_max > 1.0 && phase > 1.0 + 1e-4 && phase <= clamp_max + 1e-4 {
+        if clamp_max > 1.0
+            && self.factor > 1
+            && self.generated_in_segment < self.factor - 1
+            && phase > 1.0 + 1e-4
+            && phase <= clamp_max + 1e-4
+        {
             let t = phase.min(clamp_max);
             if t > self.last_generated_t + 1e-4 {
+                self.generated_in_segment += 1;
                 self.last_generated_t = t;
                 return TickDecision {
                     kind: TickKind::Generated,
@@ -264,7 +280,10 @@ impl PacerMath {
     /// slots. `main` uses this to avoid popping the next captured frame (and
     /// resetting the segment) before its interpolated frame has been shown.
     pub fn has_pending_generated(&self) -> bool {
-        if self.factor <= 1 || self.segment_finished {
+        if self.factor <= 1
+            || self.segment_finished
+            || self.generated_in_segment >= self.factor - 1
+        {
             return false;
         }
         if self.real_pending {
@@ -285,12 +304,14 @@ impl PacerMath {
             || self.real_pending
             || !self.segment_started
             || self.segment_finished
+            || self.generated_in_segment >= self.factor - 1
             || self.next_gen_index >= self.factor
         {
             return None;
         }
         let slot = self.next_gen_index;
         self.next_gen_index = self.factor;
+        self.generated_in_segment = self.factor - 1;
         self.last_generated_t = f64::from(slot) / f64::from(self.factor);
         Some(TickDecision {
             kind: TickKind::Generated,
@@ -676,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pacer_clamps_extrapolation_when_next_frame_queued() {
+    fn test_pacer_no_generated_beyond_segment_cap() {
         let span = 1.0 / 30.0;
         let run_to_current = |pacer: &mut PacerMath| {
             pacer.on_source_frame(0.0);
@@ -692,22 +713,53 @@ mod tests {
             assert!((end.t - 1.0).abs() < 1e-6);
         };
 
-        // No queued next frame: predictive extrapolation is allowed up to 1.06.
-        let mut free = PacerMath::new(1.06, 2);
-        run_to_current(&mut free);
-        let extrapolated = free.tick(span + span * 1.03);
-        assert_eq!(extrapolated.kind, TickKind::Generated);
-        assert!(extrapolated.t > 1.0 && extrapolated.t <= 1.06 + 1e-9);
+        // x2 has a strict cap of 1 generated frame per segment. Once that slot
+        // is consumed, neither predictive extrapolation nor a queued next frame
+        // may emit another Generated frame until a new source frame arrives.
+        for queued_next in [false, true] {
+            let mut pacer = PacerMath::new(1.06, 2);
+            run_to_current(&mut pacer);
+            let after_cap = pacer.tick_with_next_available(span + span * 1.03, queued_next);
+            assert!(
+                !matches!(after_cap.kind, TickKind::Generated),
+                "x2 segment already emitted its generated slot; got {:?}",
+                after_cap
+            );
+        }
+    }
 
-        // Next queued frame is available: extrapolation is clamped to t <= 1.0.
-        let mut queued = PacerMath::new(1.06, 2);
-        run_to_current(&mut queued);
-        let clamped = queued.tick_with_next_available(span + span * 1.03, true);
+    #[test]
+    fn test_pacer_x2_240hz_never_doubles_generated_frames() {
+        let mut pacer = PacerMath::new(1.06, 2);
+        let source_span = 1.0 / 30.0;
+        let tick_dt = 1.0 / 240.0;
+        let mut next_source = 0usize;
+        let mut real = 0usize;
+        let mut generated = 0usize;
+
+        for tick_index in 1..=240 {
+            let now = tick_index as f64 * tick_dt;
+            while (next_source as f64) * source_span <= now + 1e-9 {
+                pacer.on_source_frame((next_source as f64) * source_span);
+                next_source += 1;
+            }
+            match pacer.tick(now).kind {
+                TickKind::Real | TickKind::Current => real += 1,
+                TickKind::Generated => generated += 1,
+                TickKind::Skip => {}
+            }
+        }
+
+        assert_eq!(real, 30, "one real/current frame per 30 FPS source frame");
         assert!(
-            clamped.kind == TickKind::Skip
-                || (clamped.kind == TickKind::Generated && clamped.t <= 1.0 + 1e-9),
-            "queued next frame must clamp extrapolation, got {:?}",
-            clamped
+            generated <= 30,
+            "x2 must emit at most 30 generated frames per second, got {}",
+            generated
+        );
+        assert!(
+            generated >= 29,
+            "x2 should emit one generated frame per source interval, got {}",
+            generated
         );
     }
 }
