@@ -8,11 +8,13 @@ edition = "2021"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
     "NSArray",
+    "NSDictionary",
     "NSError",
     "NSGeometry",
     "NSObjCRuntime",
     "NSString",
     "NSThread",
+    "NSValue",
 ] }
 
 # Metal (устройство, очереди, compute-пайплайны, текстуры, сэмплеры)

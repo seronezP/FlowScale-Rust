@@ -151,6 +151,15 @@ impl PacerMath {
                     kind: TickKind::Real,
                     t: 0.0,
                 };
+            } else {
+                // Previous frame was already shown as Current at the end of the prior segment;
+                // emit the first interpolated frame immediately so 60Hz VSync never wastes a tick.
+                self.next_gen_index = 2.min(self.factor);
+                self.last_generated_t = 1.0 / f64::from(self.factor);
+                return TickDecision {
+                    kind: TickKind::Generated,
+                    t: self.last_generated_t,
+                };
             }
         }
 
@@ -286,6 +295,13 @@ mod tests {
         let d2 = pacer.tick(dt + dt);
         assert_eq!(d2.kind, TickKind::Current);
         assert!((d2.t - 1.0).abs() < 1e-6);
+
+        // Third frame arrives: left frame was already shown as Current,
+        // so it must immediately emit Generated(0.5) without skipping a VSync tick
+        pacer.on_source_frame(dt * 2.0);
+        let d3 = pacer.tick(dt * 2.0);
+        assert_eq!(d3.kind, TickKind::Generated);
+        assert!((d3.t - 0.5).abs() < 1e-6);
     }
 
     #[test]

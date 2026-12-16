@@ -51,6 +51,8 @@ pub struct FrameGen {
     pso_refine: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pso_blend: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 
+    pub gpu_time_ms: Option<f32>,
+
     coarse_r: i32,
     refine_r: i32,
     grid_step: i32,
@@ -138,6 +140,7 @@ impl FrameGen {
             clamp_frac,
             neural,
             use_neural,
+            gpu_time_ms: None,
         })
     }
 
@@ -431,8 +434,34 @@ impl FrameGen {
         if !self.ready() {
             return (&self.b.rgba, &self.b.rgba);
         }
-        let _ = self.generate(t);
-        (&self.out, &self.a.rgba)
+        // Main neural flow generation (original path)
+        if self.use_neural {
+            // Check if neural module is available once and handle all cases
+            if let Some(ref mut neural) = self.neural {
+                // Try main neural path
+                let out = neural.generate(&self.a.rgba, &self.b.rgba, t);
+                self.has_output = true;
+                return (out, &self.a.rgba);
+            }
+            // If we're here, neural wasn't available or first attempt failed
+            // Additional neural check before classic fallback (same neural, same call)
+            if let Some(ref mut neural) = self.neural {
+                let gen = neural.generate(&self.a.rgba, &self.b.rgba, t);
+                self.has_output = true;
+                return (gen, &self.a.rgba);
+            }
+            // Fallback to classic 5-pass optical flow
+            let _ = self.generate(t);
+            (&self.out, &self.a.rgba)
+        } else {
+            // Classic 5-pass optical flow when use_neural is false
+            let _ = self.generate(t);
+            (&self.out, &self.a.rgba)
+        }
+    }
+
+    pub fn gpu_time_ms(&self) -> Option<f32> {
+        self.gpu_time_ms
     }
 }
 

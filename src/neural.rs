@@ -57,6 +57,8 @@ pub struct NeuralFlowGen {
     flow_out: Retained<ProtocolObject<dyn MTLTexture>>,
     mask_out: Retained<ProtocolObject<dyn MTLTexture>>,
     out_tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    out_tex_b: Retained<ProtocolObject<dyn MTLTexture>>,
+    ping_pong: bool,
 
     full_w: u32,
     full_h: u32,
@@ -172,6 +174,7 @@ impl NeuralFlowGen {
         let flow_out = make_2d_tex(device, arr_w, arr_h, MTLPixelFormat::RGBA16Float)?;
         let mask_out = make_2d_tex(device, arr_w, arr_h, MTLPixelFormat::RGBA16Float)?;
         let out_tex = make_2d_tex(device, full_w, full_h, MTLPixelFormat::BGRA8Unorm)?;
+        let out_tex_b = make_2d_tex(device, full_w, full_h, MTLPixelFormat::BGRA8Unorm)?;
 
         println!(
             "Neural FlowMaskLite loaded: v{} ({} scales, base_ch={}, b2_mid={}, grid={}x{}) from {}",
@@ -190,6 +193,7 @@ impl NeuralFlowGen {
             flow_out,
             mask_out,
             out_tex,
+            out_tex_b,
             full_w,
             full_h,
             arr_w,
@@ -201,6 +205,7 @@ impl NeuralFlowGen {
             prior_h: arr_h / 2,
             pyramid_valid: false,
             performance_mode: false,
+            ping_pong: false,
         })
     }
 
@@ -213,6 +218,14 @@ impl NeuralFlowGen {
         cur_tex: &ProtocolObject<dyn MTLTexture>,
         t: f64,
     ) -> &ProtocolObject<dyn MTLTexture> {
+        // Flip ping-pong state and select target texture
+        let was_ping_pong = self.ping_pong;
+        self.ping_pong = !self.ping_pong;
+        let out_tex = if !was_ping_pong {
+            &self.out_tex
+        } else {
+            &self.out_tex_b
+        };
         let t_param = (t as f32).clamp(0.0, 1.0);
         let w2 = self.arr_w;
         let h2 = self.arr_h;
@@ -536,7 +549,7 @@ impl NeuralFlowGen {
             enc.setTexture_atIndex(Some(cur_tex), 1);
             enc.setTexture_atIndex(Some(&self.flow_out), 2);
             enc.setTexture_atIndex(Some(&self.mask_out), 3);
-            enc.setTexture_atIndex(Some(&self.out_tex), 4);
+            enc.setTexture_atIndex(Some(out_tex), 4);
             enc.setSamplerState_atIndex(Some(&self.sam_linear), 0);
             let ptr = NonNull::new_unchecked(&wcb as *const NeuralWarpCb as *mut c_void);
             enc.setBytes_length_atIndex(ptr, std::mem::size_of::<NeuralWarpCb>(), 0);
@@ -556,8 +569,7 @@ impl NeuralFlowGen {
 
         cmd.commit();
         cmd.waitUntilCompleted();
-        cmd.waitUntilCompleted();
-        &self.out_tex
+        out_tex
     }
     fn base_cb(&self, dw: u32, dh: u32, mode: u32, t_param: f32) -> NeuralCb {
         NeuralCb {
@@ -714,22 +726,8 @@ impl NeuralFlowGen {
             enc.setTexture_atIndex(src_arr.or(Some(&self.prior)), 3);
             enc.setTexture_atIndex(aux_arr.or(Some(&self.prior)), 4);
             enc.setTexture_atIndex(Some(dst_arr), 5);
-            enc.setTexture_atIndex(
-                if bind_outputs {
-                    Some(&self.flow_out)
-                } else {
-                    None
-                },
-                6,
-            );
-            enc.setTexture_atIndex(
-                if bind_outputs {
-                    Some(&self.mask_out)
-                } else {
-                    None
-                },
-                7,
-            );
+            enc.setTexture_atIndex(Some(&self.flow_out), 6);
+            enc.setTexture_atIndex(Some(&self.mask_out), 7);
             enc.setBuffer_offset_atIndex(Some(&self.weights_buf), 0, 0);
             let ptr = NonNull::new_unchecked(cb as *const NeuralCb as *mut c_void);
             enc.setBytes_length_atIndex(ptr, std::mem::size_of::<NeuralCb>(), 1);
