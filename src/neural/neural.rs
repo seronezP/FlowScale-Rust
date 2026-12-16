@@ -4,44 +4,17 @@ use std::ptr::NonNull;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLOrigin, MTLPixelFormat,
-    MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-    MTLSamplerState, MTLSize, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+    MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState, MTLDevice,
+    MTLPixelFormat, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
+    MTLSamplerMinMagFilter, MTLSamplerState, MTLTexture,
 };
 
 use crate::shaders::{
     compile_kernel, NEURAL_FLOW_KERNEL, NEURAL_FLOW_SHADER, NEURAL_WARP_KERNEL, NEURAL_WARP_SHADER,
 };
 
+use super::gpu::{self, NeuralCb};
 use super::weights;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct NeuralCb {
-    dst_size: [u32; 2],
-    src_size: [u32; 2],
-    full_size: [u32; 2],
-    arr_size: [u32; 2],
-    mode: u32,
-    in_ch: u32,
-    out_ch: u32,
-    act: u32,
-    w_off: u32,
-    b_off: u32,
-    w_off2: u32,
-    b_off2: u32,
-    t_param: f32,
-    dilation: u32,
-    prior_size: [u32; 2],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct NeuralWarpCb {
-    dst_size: [u32; 2],
-    pad: [u32; 2],
-}
 
 pub struct NeuralFlowGen {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -115,13 +88,13 @@ impl NeuralFlowGen {
         let arr_h = ((360.0 * s).round() as u32).max(36);
         let max_slices = ((w.base_ch.max(w.b2_mid_ch).max(18) + 3) / 4) as usize;
 
-        let feat_a = make_array_tex(device, arr_w, arr_h, max_slices)?;
-        let feat_b = make_array_tex(device, arr_w, arr_h, max_slices)?;
-        let prior = make_array_tex(device, arr_w, arr_h, 2)?;
-        let flow_out = make_2d_tex(device, arr_w, arr_h, MTLPixelFormat::RGBA16Float)?;
-        let mask_out = make_2d_tex(device, arr_w, arr_h, MTLPixelFormat::RGBA16Float)?;
-        let out_tex = make_2d_tex(device, full_w, full_h, MTLPixelFormat::BGRA8Unorm)?;
-        let out_tex_b = make_2d_tex(device, full_w, full_h, MTLPixelFormat::BGRA8Unorm)?;
+        let feat_a = gpu::make_array_tex(device, arr_w, arr_h, max_slices)?;
+        let feat_b = gpu::make_array_tex(device, arr_w, arr_h, max_slices)?;
+        let prior = gpu::make_array_tex(device, arr_w, arr_h, 2)?;
+        let flow_out = gpu::make_2d_tex(device, arr_w, arr_h, MTLPixelFormat::RGBA16Float)?;
+        let mask_out = gpu::make_2d_tex(device, arr_w, arr_h, MTLPixelFormat::RGBA16Float)?;
+        let out_tex = gpu::make_2d_tex(device, full_w, full_h, MTLPixelFormat::BGRA8Unorm)?;
+        let out_tex_b = gpu::make_2d_tex(device, full_w, full_h, MTLPixelFormat::BGRA8Unorm)?;
 
         println!(
             "Neural FlowMaskLite loaded: v{} ({} scales, base_ch={}, b2_mid={}, grid={}x{}) from {}",
@@ -195,8 +168,14 @@ impl NeuralFlowGen {
         if !self.pyramid_valid {
             if self.scales == 5 {
                 let mut cb = self.base_cb(w16, h16, 0, pyr_t);
-                self.dispatch_flow(
+                gpu::dispatch_flow(
                     &cmd,
+                    &self.pso_flow,
+                    &self.weights_buf,
+                    &self.sam_linear,
+                    &self.prior,
+                    &self.flow_out,
+                    &self.mask_out,
                     &cb,
                     1,
                     prev_tex,
@@ -220,12 +199,18 @@ impl NeuralFlowGen {
                     2,
                     &mut a_is_src,
                 );
-                self.save_prior(&cmd, a_is_src, w16, h16);
+                gpu::save_prior(&cmd, &self.feat_a, &self.feat_b, &self.prior, a_is_src, w16, h16);
 
                 cb = self.base_cb(w8, h8, 3, pyr_t);
                 cb.src_size = [w16, h16];
-                self.dispatch_flow(
+                gpu::dispatch_flow(
                     &cmd,
+                    &self.pso_flow,
+                    &self.weights_buf,
+                    &self.sam_linear,
+                    &self.prior,
+                    &self.flow_out,
+                    &self.mask_out,
                     &cb,
                     1,
                     prev_tex,
@@ -253,8 +238,14 @@ impl NeuralFlowGen {
                 let mut add8 = self.base_cb(w8, h8, 4, pyr_t);
                 add8.src_size = [w16, h16];
                 let (src_f, dst_f) = self.feat_pair(a_is_src);
-                self.dispatch_flow(
+                gpu::dispatch_flow(
                     &cmd,
+                    &self.pso_flow,
+                    &self.weights_buf,
+                    &self.sam_linear,
+                    &self.prior,
+                    &self.flow_out,
+                    &self.mask_out,
                     &add8,
                     1,
                     prev_tex,
@@ -265,13 +256,19 @@ impl NeuralFlowGen {
                     false,
                 );
                 a_is_src = !a_is_src;
-                self.save_prior(&cmd, a_is_src, w8, h8);
+                gpu::save_prior(&cmd, &self.feat_a, &self.feat_b, &self.prior, a_is_src, w8, h8);
             }
 
             if self.scales == 4 {
                 let cb = self.base_cb(w8, h8, 0, pyr_t);
-                self.dispatch_flow(
+                gpu::dispatch_flow(
                     &cmd,
+                    &self.pso_flow,
+                    &self.weights_buf,
+                    &self.sam_linear,
+                    &self.prior,
+                    &self.flow_out,
+                    &self.mask_out,
                     &cb,
                     1,
                     prev_tex,
@@ -283,14 +280,20 @@ impl NeuralFlowGen {
                 );
                 a_is_src = true;
                 self.run_block(&cmd, prev_tex, cur_tex, w8, h8, 10, self.base_ch, 5, &mut off, 2, &mut a_is_src);
-                self.save_prior(&cmd, a_is_src, w8, h8);
+                gpu::save_prior(&cmd, &self.feat_a, &self.feat_b, &self.prior, a_is_src, w8, h8);
             }
 
             if self.scales >= 4 {
                 let mut cb = self.base_cb(w4, h4, 3, pyr_t);
                 cb.src_size = [w8, h8];
-                self.dispatch_flow(
+                gpu::dispatch_flow(
                     &cmd,
+                    &self.pso_flow,
+                    &self.weights_buf,
+                    &self.sam_linear,
+                    &self.prior,
+                    &self.flow_out,
+                    &self.mask_out,
                     &cb,
                     1,
                     prev_tex,
@@ -318,8 +321,14 @@ impl NeuralFlowGen {
                 let mut add4 = self.base_cb(w4, h4, 4, pyr_t);
                 add4.src_size = [w8, h8];
                 let (src_f, dst_f) = self.feat_pair(a_is_src);
-                self.dispatch_flow(
+                gpu::dispatch_flow(
                     &cmd,
+                    &self.pso_flow,
+                    &self.weights_buf,
+                    &self.sam_linear,
+                    &self.prior,
+                    &self.flow_out,
+                    &self.mask_out,
                     &add4,
                     1,
                     prev_tex,
@@ -330,11 +339,17 @@ impl NeuralFlowGen {
                     false,
                 );
                 a_is_src = !a_is_src;
-                self.save_prior(&cmd, a_is_src, w4, h4);
+                gpu::save_prior(&cmd, &self.feat_a, &self.feat_b, &self.prior, a_is_src, w4, h4);
             } else {
                 let cb = self.base_cb(w4, h4, 0, pyr_t);
-                self.dispatch_flow(
+                gpu::dispatch_flow(
                     &cmd,
+                    &self.pso_flow,
+                    &self.weights_buf,
+                    &self.sam_linear,
+                    &self.prior,
+                    &self.flow_out,
+                    &self.mask_out,
                     &cb,
                     1,
                     prev_tex,
@@ -358,14 +373,20 @@ impl NeuralFlowGen {
                     1,
                     &mut a_is_src,
                 );
-                self.save_prior(&cmd, a_is_src, w4, h4);
+                gpu::save_prior(&cmd, &self.feat_a, &self.feat_b, &self.prior, a_is_src, w4, h4);
             }
 
             if !self.performance_mode {
                 let mut cb = self.base_cb(w2, h2, 3, pyr_t);
                 cb.src_size = [w4, h4];
-                self.dispatch_flow(
+                gpu::dispatch_flow(
                     &cmd,
+                    &self.pso_flow,
+                    &self.weights_buf,
+                    &self.sam_linear,
+                    &self.prior,
+                    &self.flow_out,
+                    &self.mask_out,
                     &cb,
                     1,
                     prev_tex,
@@ -393,8 +414,14 @@ impl NeuralFlowGen {
                 let mut add2 = self.base_cb(w2, h2, 4, pyr_t);
                 add2.src_size = [w4, h4];
                 let (src_f, dst_f) = self.feat_pair(a_is_src);
-                self.dispatch_flow(
+                gpu::dispatch_flow(
                     &cmd,
+                    &self.pso_flow,
+                    &self.weights_buf,
+                    &self.sam_linear,
+                    &self.prior,
+                    &self.flow_out,
+                    &self.mask_out,
                     &add2,
                     1,
                     prev_tex,
@@ -405,7 +432,7 @@ impl NeuralFlowGen {
                     false,
                 );
                 a_is_src = !a_is_src;
-                self.save_prior(&cmd, a_is_src, w2, h2);
+                gpu::save_prior(&cmd, &self.feat_a, &self.feat_b, &self.prior, a_is_src, w2, h2);
                 self.prior_w = w2;
                 self.prior_h = h2;
             } else {
@@ -431,8 +458,14 @@ impl NeuralFlowGen {
         let mut prep_ref = self.base_cb(w4, h4, 5, t_param);
         prep_ref.src_size = [self.prior_w, self.prior_h];
         prep_ref.prior_size = [self.prior_w, self.prior_h];
-        self.dispatch_flow(
+        gpu::dispatch_flow(
             &cmd,
+            &self.pso_flow,
+            &self.weights_buf,
+            &self.sam_linear,
+            &self.prior,
+            &self.flow_out,
+            &self.mask_out,
             &prep_ref,
             1,
             prev_tex,
@@ -461,8 +494,14 @@ impl NeuralFlowGen {
         pack.src_size = [w4, h4];
         pack.prior_size = [self.prior_w, self.prior_h];
         let (src_feat, dst_feat) = self.feat_pair(a_is_src);
-        self.dispatch_flow(
+        gpu::dispatch_flow(
             &cmd,
+            &self.pso_flow,
+            &self.weights_buf,
+            &self.sam_linear,
+            &self.prior,
+            &self.flow_out,
+            &self.mask_out,
             &pack,
             1,
             prev_tex,
@@ -473,34 +512,18 @@ impl NeuralFlowGen {
             true,
         );
 
-        let enc = cmd.computeCommandEncoder().unwrap();
-        enc.setComputePipelineState(&self.pso_warp);
-        let wcb = NeuralWarpCb {
-            dst_size: [self.full_w, self.full_h],
-            pad: [0, 0],
-        };
-        unsafe {
-            enc.setTexture_atIndex(Some(prev_tex), 0);
-            enc.setTexture_atIndex(Some(cur_tex), 1);
-            enc.setTexture_atIndex(Some(&self.flow_out), 2);
-            enc.setTexture_atIndex(Some(&self.mask_out), 3);
-            enc.setTexture_atIndex(Some(out_tex), 4);
-            enc.setSamplerState_atIndex(Some(&self.sam_linear), 0);
-            let ptr = NonNull::new_unchecked(&wcb as *const NeuralWarpCb as *mut c_void);
-            enc.setBytes_length_atIndex(ptr, std::mem::size_of::<NeuralWarpCb>(), 0);
-        }
-        let tg = MTLSize {
-            width: 8,
-            height: 8,
-            depth: 1,
-        };
-        let grid = MTLSize {
-            width: ((self.full_w + 7) / 8) as usize,
-            height: ((self.full_h + 7) / 8) as usize,
-            depth: 1,
-        };
-        enc.dispatchThreadgroups_threadsPerThreadgroup(grid, tg);
-        enc.endEncoding();
+        gpu::dispatch_warp(
+            &cmd,
+            &self.pso_warp,
+            &self.sam_linear,
+            prev_tex,
+            cur_tex,
+            &self.flow_out,
+            &self.mask_out,
+            out_tex,
+            self.full_w,
+            self.full_h,
+        );
 
         cmd.commit();
         cmd.waitUntilCompleted();
@@ -560,8 +583,14 @@ impl NeuralFlowGen {
         c0.w_off = *off;
         *off += cmid * in_s * 9;
         let (s0, d0) = self.feat_pair(*a_is_src);
-        self.dispatch_flow(
+        gpu::dispatch_flow(
             cmd,
+            &self.pso_flow,
+            &self.weights_buf,
+            &self.sam_linear,
+            &self.prior,
+            &self.flow_out,
+            &self.mask_out,
             &c0,
             mid_s,
             prev_tex,
@@ -582,8 +611,14 @@ impl NeuralFlowGen {
         c1.w_off = *off;
         *off += mid_s * 9;
         let (s1, d1) = self.feat_pair(*a_is_src);
-        self.dispatch_flow(
+        gpu::dispatch_flow(
             cmd,
+            &self.pso_flow,
+            &self.weights_buf,
+            &self.sam_linear,
+            &self.prior,
+            &self.flow_out,
+            &self.mask_out,
             &c1,
             mid_s,
             prev_tex,
@@ -604,8 +639,14 @@ impl NeuralFlowGen {
         c2.w_off = *off;
         *off += cmid * mid_s;
         let (s2, d2) = self.feat_pair(*a_is_src);
-        self.dispatch_flow(
+        gpu::dispatch_flow(
             cmd,
+            &self.pso_flow,
+            &self.weights_buf,
+            &self.sam_linear,
+            &self.prior,
+            &self.flow_out,
+            &self.mask_out,
             &c2,
             mid_s,
             prev_tex,
@@ -625,8 +666,14 @@ impl NeuralFlowGen {
         c3.w_off = *off;
         *off += cout * mid_s * 9;
         let (s3, d3) = self.feat_pair(*a_is_src);
-        self.dispatch_flow(
+        gpu::dispatch_flow(
             cmd,
+            &self.pso_flow,
+            &self.weights_buf,
+            &self.sam_linear,
+            &self.prior,
+            &self.flow_out,
+            &self.mask_out,
             &c3,
             out_s,
             prev_tex,
@@ -638,130 +685,11 @@ impl NeuralFlowGen {
         );
         *a_is_src = !*a_is_src;
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_flow(
-        &self,
-        cmd: &ProtocolObject<dyn MTLCommandBuffer>,
-        cb: &NeuralCb,
-        z_slices: u32,
-        prev_tex: &ProtocolObject<dyn MTLTexture>,
-        cur_tex: &ProtocolObject<dyn MTLTexture>,
-        src_arr: Option<&ProtocolObject<dyn MTLTexture>>,
-        aux_arr: Option<&ProtocolObject<dyn MTLTexture>>,
-        dst_arr: &ProtocolObject<dyn MTLTexture>,
-        bind_outputs: bool,
-    ) {
-        let enc = cmd.computeCommandEncoder().unwrap();
-        enc.setComputePipelineState(&self.pso_flow);
-        unsafe {
-            enc.setTexture_atIndex(Some(prev_tex), 0);
-            enc.setTexture_atIndex(Some(cur_tex), 1);
-            enc.setTexture_atIndex(src_arr.or(Some(&self.prior)), 2);
-            enc.setTexture_atIndex(src_arr.or(Some(&self.prior)), 3);
-            enc.setTexture_atIndex(aux_arr.or(Some(&self.prior)), 4);
-            enc.setTexture_atIndex(Some(dst_arr), 5);
-            enc.setTexture_atIndex(Some(&self.flow_out), 6);
-            enc.setTexture_atIndex(Some(&self.mask_out), 7);
-            enc.setBuffer_offset_atIndex(Some(&self.weights_buf), 0, 0);
-            let ptr = NonNull::new_unchecked(cb as *const NeuralCb as *mut c_void);
-            enc.setBytes_length_atIndex(ptr, std::mem::size_of::<NeuralCb>(), 1);
-            enc.setSamplerState_atIndex(Some(&self.sam_linear), 0);
-        }
-        let tg = MTLSize {
-            width: 8,
-            height: 8,
-            depth: 1,
-        };
-        let grid = MTLSize {
-            width: ((cb.dst_size[0] + 7) / 8) as usize,
-            height: ((cb.dst_size[1] + 7) / 8) as usize,
-            depth: z_slices.max(1) as usize,
-        };
-        enc.dispatchThreadgroups_threadsPerThreadgroup(grid, tg);
-        enc.endEncoding();
-    }
-
-    fn save_prior(
-        &self,
-        cmd: &ProtocolObject<dyn MTLCommandBuffer>,
-        from_a: bool,
-        pw: u32,
-        ph: u32,
-    ) {
-        let src = if from_a { &self.feat_a } else { &self.feat_b };
-        let blit = cmd.blitCommandEncoder().unwrap();
-        let origin = MTLOrigin { x: 0, y: 0, z: 0 };
-        let size = MTLSize {
-            width: pw.max(1) as usize,
-            height: ph.max(1) as usize,
-            depth: 1,
-        };
-        for slice in 0..2 {
-            unsafe {
-                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                    src,
-                    slice,
-                    0,
-                    origin,
-                    size,
-                    &self.prior,
-                    slice,
-                    0,
-                    origin,
-                );
-            }
-        }
-        blit.endEncoding();
-    }
-}
-
-fn make_2d_tex(
-    device: &ProtocolObject<dyn MTLDevice>,
-    w: u32,
-    h: u32,
-    format: MTLPixelFormat,
-) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
-    let desc = unsafe {
-        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            format,
-            w.max(1) as usize,
-            h.max(1) as usize,
-            false,
-        )
-    };
-    desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
-    device
-        .newTextureWithDescriptor(&desc)
-        .ok_or_else(|| format!("Failed to create 2D texture {}x{}", w, h))
-}
-
-fn make_array_tex(
-    device: &ProtocolObject<dyn MTLDevice>,
-    w: u32,
-    h: u32,
-    slices: usize,
-) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
-    let desc = unsafe {
-        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            MTLPixelFormat::RGBA16Float,
-            w.max(1) as usize,
-            h.max(1) as usize,
-            false,
-        )
-    };
-    unsafe {
-        desc.setTextureType(MTLTextureType::Type2DArray);
-        desc.setArrayLength(slices.max(1));
-    }
-    desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
-    device
-        .newTextureWithDescriptor(&desc)
-        .ok_or_else(|| format!("Failed to create 2DArray texture {}x{}x{}", w, h, slices))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::gpu::make_2d_tex;
     use super::*;
     use objc2_metal::MTLCreateSystemDefaultDevice;
 
