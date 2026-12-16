@@ -64,6 +64,8 @@ pub struct ClassicFlowGen {
     tau: f32,
     k_occ: f32,
     clamp_frac: f32,
+    /// Set while frames were copied only (`copy_real_frame`), i.e. the `a`/`b` pyramids are stale.
+    pyramid_stale: bool,
 }
 
 impl ClassicFlowGen {
@@ -83,7 +85,7 @@ impl ClassicFlowGen {
         let sup = artifact_sup.clamp(0.0, 1.0);
         let clamp_frac = 0.020 + 0.060 * (1.0 - sup);
         let k_occ = 8.0 + 12.0 * sup;
-        let tau = 0.10;
+        let tau = 0.055;
 
         let gw = ((src_w + grid_step as u32 - 1) / grid_step as u32).max(1);
         let gh = ((src_h + grid_step as u32 - 1) / grid_step as u32).max(1);
@@ -133,6 +135,7 @@ impl ClassicFlowGen {
             tau,
             k_occ,
             clamp_frac,
+            pyramid_stale: false,
         })
     }
 
@@ -214,6 +217,62 @@ impl ClassicFlowGen {
         self.clamp_frac * (self.w.min(self.h) as f32)
     }
 
+    /// One frame copy + swap without any classic pyramid or optical-flow work.
+    ///
+    /// Used by the neural path, which only consumes the raw RGBA pair (`prev_tex()` /
+    /// `cur_tex()`). `previous_frame()` / `current_frame()` / `ready()` stay valid because
+    /// the ping-pong swap and the blit still happen here.
+    pub fn copy_real_frame(&mut self, src_rgba: &ProtocolObject<dyn MTLTexture>) {
+        self.has_output = false;
+        if self.has_cur {
+            std::mem::swap(&mut self.a, &mut self.b);
+            self.has_prev = true;
+        }
+
+        let cmd = self
+            .queue
+            .commandBuffer()
+            .expect("Failed to create MTLCommandBuffer");
+        self.blit_frame(&cmd, src_rgba);
+        cmd.commit();
+
+        self.has_cur = true;
+        // The brightness pyramids were not refreshed for this frame; rebuild both chains if the
+        // classic pipeline is used again.
+        self.pyramid_stale = true;
+    }
+
+    /// Blits the captured RGBA frame into the current (`b`) chain.
+    fn blit_frame(
+        &self,
+        cmd: &ProtocolObject<dyn MTLCommandBuffer>,
+        src_rgba: &ProtocolObject<dyn MTLTexture>,
+    ) {
+        let blit = cmd
+            .blitCommandEncoder()
+            .expect("Failed to create MTLBlitCommandEncoder");
+        let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+        let size = MTLSize {
+            width: self.w as usize,
+            height: self.h as usize,
+            depth: 1,
+        };
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                src_rgba,
+                0,
+                0,
+                origin,
+                size,
+                &self.b.rgba,
+                0,
+                0,
+                origin,
+            );
+        }
+        blit.endEncoding();
+    }
+
     /// Submits a new real frame to the GPU (copies into b.rgba, builds the brightness pyramid, and recomputes flow).
     pub fn on_new_real_frame(&mut self, src_rgba: &ProtocolObject<dyn MTLTexture>) {
         self.has_output = false;
@@ -228,74 +287,21 @@ impl ClassicFlowGen {
             .expect("Failed to create MTLCommandBuffer");
 
         // 1. Copy the incoming texture into b.rgba via BlitCommandEncoder
-        {
-            let blit = cmd
-                .blitCommandEncoder()
-                .expect("Failed to create MTLBlitCommandEncoder");
-            let origin = MTLOrigin { x: 0, y: 0, z: 0 };
-            let size = MTLSize {
-                width: self.w as usize,
-                height: self.h as usize,
-                depth: 1,
-            };
-            unsafe {
-                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                    src_rgba,
-                    0,
-                    0,
-                    origin,
-                    size,
-                    &self.b.rgba,
-                    0,
-                    0,
-                    origin,
-                );
-            }
-            blit.endEncoding();
-        }
+        self.blit_frame(&cmd, src_rgba);
 
-        // 2. Compute the brightness pyramid (rgba -> half -> quart) and, if a pair exists, optical flow
+        // 2. Compute the brightness pyramid (rgba -> half -> quart) and, if a pair exists, optical flow.
+        //    If the previous frames only went through `copy_real_frame`, the swapped-in `a` chain
+        //    has a stale pyramid, so rebuild it as well.
+        let rebuild_prev = std::mem::take(&mut self.pyramid_stale);
         {
             let enc = cmd
                 .computeCommandEncoder()
                 .expect("Failed to create MTLComputeCommandEncoder");
 
-            let half_w = (self.w / 2).max(1);
-            let half_h = (self.h / 2).max(1);
-            let quart_w = (half_w / 2).max(1);
-            let quart_h = (half_h / 2).max(1);
-
-            // rgba -> half
-            let cb_to_y = FgCb {
-                src_size: [self.w, self.h],
-                dst_size: [half_w, half_h],
-                ..Default::default()
-            };
-            dispatch_2d(
-                &enc,
-                &self.pso_to_y,
-                &[Some(&self.b.rgba), Some(&self.b.half)],
-                &[],
-                &cb_to_y,
-                half_w,
-                half_h,
-            );
-
-            // half -> quart
-            let cb_down = FgCb {
-                src_size: [half_w, half_h],
-                dst_size: [quart_w, quart_h],
-                ..Default::default()
-            };
-            dispatch_2d(
-                &enc,
-                &self.pso_down2x,
-                &[Some(&self.b.half), Some(&self.b.quart)],
-                &[],
-                &cb_down,
-                quart_w,
-                quart_h,
-            );
+            encode_y_chain(&enc, &self.pso_to_y, &self.pso_down2x, &self.b, self.w, self.h);
+            if rebuild_prev && self.has_prev {
+                encode_y_chain(&enc, &self.pso_to_y, &self.pso_down2x, &self.a, self.w, self.h);
+            }
 
             if self.has_prev {
                 let cb_flow = FgCb {
@@ -415,6 +421,53 @@ impl ClassicFlowGen {
         self.has_output = true;
         &self.out
     }
+}
+
+/// Encodes the `rgba_to_y` + `downsample2x` passes for one frame chain.
+fn encode_y_chain(
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    pso_to_y: &ProtocolObject<dyn MTLComputePipelineState>,
+    pso_down2x: &ProtocolObject<dyn MTLComputePipelineState>,
+    chain: &YChain,
+    w: u32,
+    h: u32,
+) {
+    let half_w = (w / 2).max(1);
+    let half_h = (h / 2).max(1);
+    let quart_w = (half_w / 2).max(1);
+    let quart_h = (half_h / 2).max(1);
+
+    // rgba -> half
+    let cb_to_y = FgCb {
+        src_size: [w, h],
+        dst_size: [half_w, half_h],
+        ..Default::default()
+    };
+    dispatch_2d(
+        enc,
+        pso_to_y,
+        &[Some(&chain.rgba), Some(&chain.half)],
+        &[],
+        &cb_to_y,
+        half_w,
+        half_h,
+    );
+
+    // half -> quart
+    let cb_down = FgCb {
+        src_size: [half_w, half_h],
+        dst_size: [quart_w, quart_h],
+        ..Default::default()
+    };
+    dispatch_2d(
+        enc,
+        pso_down2x,
+        &[Some(&chain.half), Some(&chain.quart)],
+        &[],
+        &cb_down,
+        quart_w,
+        quart_h,
+    );
 }
 
 fn make_pso(

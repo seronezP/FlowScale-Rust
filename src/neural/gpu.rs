@@ -33,7 +33,8 @@ pub struct NeuralCb {
 #[derive(Clone, Copy, Default)]
 pub struct NeuralWarpCb {
     pub dst_size: [u32; 2],
-    pub pad: [u32; 2],
+    pub t: f32,
+    pub pad: f32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -71,13 +72,13 @@ pub fn dispatch_flow(
         enc.setSamplerState_atIndex(Some(sam_linear), 0);
     }
     let tg = MTLSize {
-        width: 8,
-        height: 8,
+        width: 16,
+        height: 16,
         depth: 1,
     };
     let grid = MTLSize {
-        width: ((cb.dst_size[0] + 7) / 8) as usize,
-        height: ((cb.dst_size[1] + 7) / 8) as usize,
+        width: ((cb.dst_size[0] + 15) / 16) as usize,
+        height: ((cb.dst_size[1] + 15) / 16) as usize,
         depth: z_slices.max(1) as usize,
     };
     enc.dispatchThreadgroups_threadsPerThreadgroup(grid, tg);
@@ -96,12 +97,14 @@ pub fn dispatch_warp(
     out_tex: &ProtocolObject<dyn MTLTexture>,
     full_w: u32,
     full_h: u32,
+    t: f32,
 ) {
     let enc = cmd.computeCommandEncoder().unwrap();
     enc.setComputePipelineState(pso_warp);
     let wcb = NeuralWarpCb {
         dst_size: [full_w, full_h],
-        pad: [0, 0],
+        t,
+        pad: 0.0,
     };
     unsafe {
         enc.setTexture_atIndex(Some(prev_tex), 0);
@@ -114,13 +117,13 @@ pub fn dispatch_warp(
         enc.setBytes_length_atIndex(ptr, std::mem::size_of::<NeuralWarpCb>(), 0);
     }
     let tg = MTLSize {
-        width: 8,
-        height: 8,
+        width: 16,
+        height: 16,
         depth: 1,
     };
     let grid = MTLSize {
-        width: ((full_w + 7) / 8) as usize,
-        height: ((full_h + 7) / 8) as usize,
+        width: ((full_w + 15) / 16) as usize,
+        height: ((full_h + 15) / 16) as usize,
         depth: 1,
     };
     enc.dispatchThreadgroups_threadsPerThreadgroup(grid, tg);

@@ -47,9 +47,9 @@ impl FgQuality {
     /// Returns (coarse_r, refine_r, grid_step, use_refine) from the preset table
     pub fn params(self) -> (i32, i32, i32, bool) {
         match self {
-            FgQuality::Performance => (6, 0, 16, false),
-            FgQuality::Balanced => (8, 3, 16, true),
-            FgQuality::Quality => (10, 4, 16, true),
+            FgQuality::Performance => (6, 2, 8, false),
+            FgQuality::Balanced => (8, 3, 8, true),
+            FgQuality::Quality => (10, 4, 8, true),
         }
     }
 }
@@ -60,11 +60,31 @@ pub enum PresentMode {
     ImmediateTearing,
 }
 
+/// Spatial upscaling mode applied before presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpscaleMode {
+    Off,
+    Lanczos3,
+}
+
+impl UpscaleMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            UpscaleMode::Off => "Off",
+            UpscaleMode::Lanczos3 => "Lanczos-3",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub fg_mode: FgMode,
     pub fg_quality: FgQuality,
     pub present_mode: PresentMode,
+    /// Spatial upscaler applied before presentation (Lossless Scaling style).
+    pub upscale_mode: UpscaleMode,
+    /// Stretch the overlay to the primary screen and upscale the captured window into it.
+    pub fullscreen_scale: bool,
     pub predictive: bool,
     pub artifact_suppression: f32,
     pub show_hud: bool,
@@ -81,6 +101,8 @@ impl Default for Settings {
             fg_mode: FgMode::X2,
             fg_quality: FgQuality::Performance,
             present_mode: PresentMode::VSync,
+            upscale_mode: UpscaleMode::Lanczos3,
+            fullscreen_scale: true,
             predictive: true,
             artifact_suppression: 0.45,
             show_hud: true,

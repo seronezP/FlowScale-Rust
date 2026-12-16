@@ -25,7 +25,7 @@ use crate::framegen::FrameGen;
 use crate::overlay::{set_native_overlay, snap_to_sc_rect};
 use crate::pacer::{PacerMath, TickKind};
 use crate::presenter::Presenter;
-use crate::settings::{FgMode, FgQuality, Settings};
+use crate::settings::{FgMode, FgQuality, Settings, UpscaleMode};
 use crate::telemetry::Telemetry;
 
 struct FlowScaleApp {
@@ -49,7 +49,7 @@ struct FlowScaleApp {
 
 impl FlowScaleApp {
     fn new(settings: Settings, filter_arg: Option<String>) -> Self {
-        let clamp_max = if settings.predictive { 1.04 } else { 1.0 };
+        let clamp_max = if settings.predictive { 1.06 } else { 1.0 };
         let factor = settings.fg_mode.factor();
         Self {
             settings,
@@ -72,18 +72,30 @@ impl FlowScaleApp {
     }
 
     fn rebuild_pacer(&mut self) {
-        let clamp_max = if self.settings.predictive { 1.04 } else { 1.0 };
+        let clamp_max = if self.settings.predictive { 1.06 } else { 1.0 };
         self.pacer = PacerMath::new(clamp_max, self.settings.fg_mode.factor());
     }
 
+    /// Overlay geometry: the whole primary screen when `fullscreen_scale` is on
+    /// (Lossless Scaling style), otherwise the exact target window bounds.
+    fn overlay_bounds(&self) -> (f64, f64, f64, f64) {
+        if self.settings.fullscreen_scale {
+            overlay::primary_screen_bounds()
+        } else if let Some(cap) = &self.capture {
+            cap.target_bounds()
+        } else {
+            (0.0, 0.0, 1920.0, 1080.0)
+        }
+    }
+
     fn toggle_overlay_mode(&mut self) {
-        let (Some(win), Some(cap)) = (&self.window, &self.capture) else {
+        let (Some(win), Some(_cap)) = (&self.window, &self.capture) else {
             return;
         };
         self.overlay_mode = !self.overlay_mode;
 
         if self.overlay_mode {
-            let (x, y, w, h) = cap.target_bounds();
+            let (x, y, w, h) = self.overlay_bounds();
             win.set_decorations(false);
             win.set_window_level(WindowLevel::AlwaysOnTop);
             win.set_outer_position(LogicalPosition::new(x, y));
@@ -110,9 +122,23 @@ impl ApplicationHandler for FlowScaleApp {
             return;
         }
 
-        let (target_win, target_info) =
-            window_picker::select_target_window(self.filter_arg.as_deref())
-                .expect("No suitable target window found");
+        let (target_win, target_info) = match self.filter_arg.as_deref() {
+            // An explicit CLI filter always wins (optional fallback path).
+            Some(filter) => window_picker::select_target_window(Some(filter))
+                .expect("No suitable target window found"),
+            // Default UX: follow whatever app the user is looking at right now.
+            None => {
+                let pid = overlay::frontmost_pid();
+                window_picker::find_window_by_pid(pid).unwrap_or_else(|e| {
+                    println!(
+                        "Frontmost window lookup failed ({}); falling back to the first suitable window.",
+                        e
+                    );
+                    window_picker::select_target_window(None)
+                        .expect("No suitable target window found")
+                })
+            }
+        };
         let label = format!("{} — {}", target_info.app_name, target_info.title);
         self.target_window_id = target_info.window_id;
         self.target_pid = target_info.owner_pid;
@@ -247,23 +273,29 @@ impl ApplicationHandler for FlowScaleApp {
                         }
                     }
                 }
+                let overlay_bounds = if self.overlay_mode {
+                    Some(self.overlay_bounds())
+                } else {
+                    None
+                };
                 let (Some(capture), Some(fg), Some(presenter)) =
                     (&self.capture, &mut self.framegen, &self.presenter)
                 else {
                     return;
                 };
 
-                if self.overlay_mode && self.last_bounds_sync.elapsed().as_millis() >= 33 {
-                    if let (Some(win), Some(capture)) = (&self.window, &self.capture) {
-                        let (x, y, w, h) = capture.target_bounds();
-                        overlay::sync_overlay_with_target(
-                            win,
-                            self.target_window_id,
-                            self.target_pid,
-                            (x, y, w, h),
-                        );
+                if let Some((x, y, w, h)) = overlay_bounds {
+                    if self.last_bounds_sync.elapsed().as_millis() >= 33 {
+                        if let Some(win) = &self.window {
+                            overlay::sync_overlay_with_target(
+                                win,
+                                self.target_window_id,
+                                self.target_pid,
+                                (x, y, w, h),
+                            );
+                        }
+                        self.last_bounds_sync = Instant::now();
                     }
-                    self.last_bounds_sync = Instant::now();
                 }
 
                 if let Some(frame) = capture.take_latest() {
@@ -277,6 +309,7 @@ impl ApplicationHandler for FlowScaleApp {
                     }
                 }
 
+                let use_lanczos = matches!(self.settings.upscale_mode, UpscaleMode::Lanczos3);
                 let now = self.start_time.elapsed().as_secs_f64();
                 let split_x = if self.split_screen { 0.5 } else { 0.0 };
                 let decision = self.pacer.tick(now);
@@ -284,13 +317,13 @@ impl ApplicationHandler for FlowScaleApp {
                 match decision.kind {
                     TickKind::Real => {
                         if let Some(tex) = fg.previous_frame() {
-                            presenter.present(tex, tex, split_x, false);
+                            presenter.present(tex, tex, split_x, false, use_lanczos);
                             self.stats.record_real();
                         }
                     }
                     TickKind::Current => {
                         if let Some(tex) = fg.current_frame() {
-                            presenter.present(tex, tex, split_x, false);
+                            presenter.present(tex, tex, split_x, false, use_lanczos);
                             self.stats.record_real();
                         }
                     }
@@ -298,7 +331,7 @@ impl ApplicationHandler for FlowScaleApp {
                         let gen_start = Instant::now();
                         let tex = fg.generate(decision.t);
                         let gen_duration = gen_start.elapsed();
-                        presenter.present(tex, tex, split_x, true);
+                        presenter.present(tex, tex, split_x, true, use_lanczos);
                         self.stats.record_generated(gen_duration);
                     }
                     TickKind::Skip => { std::thread::sleep(std::time::Duration::from_millis(1)); }

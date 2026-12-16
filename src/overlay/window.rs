@@ -158,6 +158,38 @@ pub fn sync_overlay_with_target(
     }
 }
 
+/// Bounds of the primary display in ScreenCaptureKit coordinates (top-left origin).
+///
+/// For the primary screen the AppKit frame origin is already `(0, 0)` and its
+/// height equals the reference height, so no Y flip is required.
+pub fn primary_screen_bounds() -> (f64, f64, f64, f64) {
+    unsafe {
+        let Some(screen_cls) = AnyClass::get(c"NSScreen") else {
+            return (0.0, 0.0, 1920.0, 1080.0);
+        };
+        let main: *mut AnyObject = msg_send![screen_cls, mainScreen];
+        let screen = if main.is_null() {
+            let screens: *mut AnyObject = msg_send![screen_cls, screens];
+            if screens.is_null() {
+                return (0.0, 0.0, 1920.0, 1080.0);
+            }
+            let count: usize = msg_send![screens, count];
+            if count == 0 {
+                return (0.0, 0.0, 1920.0, 1080.0);
+            }
+            let first: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
+            first
+        } else {
+            main
+        };
+        if screen.is_null() {
+            return (0.0, 0.0, 1920.0, 1080.0);
+        }
+        let frame: NSRect = msg_send![screen, frame];
+        (0.0, 0.0, frame.size.width, frame.size.height)
+    }
+}
+
 pub fn frontmost_pid() -> i32 {
     unsafe {
         let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {

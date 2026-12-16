@@ -10,7 +10,7 @@ FlowScale captures macOS application windows with zero CPU memory copies (`IOSur
 
 ## Key Features
 
-- **Neural `FlowMaskLite` (`FSNW v3`) on Metal FP16:** Runs a 5-scale convolutional optical-flow and occlusion-mask network (`neural_flow.metal` + `neural_warp.metal`) using `half4` SIMD math and `10x10` threadgroup tile caching directly on Apple GPU cores (`models/neural_hlsl_weights.bin`).
+- **Neural `FlowMaskLite` (`FSNW v3`) on Metal FP16:** Runs a 5-scale convolutional optical-flow and occlusion-mask network (`neural_flow.metal` + `neural_warp.metal`) using `half4` SIMD math and `18x18` halo threadgroup tile caching (16x16 threadgroups) directly on Apple GPU cores (`models/neural_hlsl_weights.bin`).
 - **Classic Optical-Flow Fallback:** Includes 5 hand-tuned Metal compute kernels (`rgba_to_y`, `downsample2x`, `flow_coarse`, `flow_refine`, `warp_blend`) for zero-weight environments.
 - **Anti-Ringing Lanczos-3 Spatial Upscaler:** Optional 6x6 separable sinc upscaling kernel (`lanczos3.metal`) with local min/max clamping to eliminate ringing halos.
 - **Zero-Copy Window Capture:** Uses `ScreenCaptureKit` (`SCStream`) backed by hardware `IOSurface` textures bound directly into Metal (`newTextureWithDescriptor:iosurface:plane:`).

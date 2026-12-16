@@ -12,14 +12,47 @@ use objc2_foundation::{NSError, NSObject, NSObjectProtocol};
 use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTexture, MTLTextureDescriptor, MTLTextureUsage};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamOutput,
-    SCStreamOutputType, SCWindow,
+    SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamFrameInfoStatus,
+    SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
 extern "C" {
     fn CVPixelBufferGetIOSurface(pixel_buffer: &CVImageBuffer) -> *mut IOSurfaceRef;
     fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
+    fn CMSampleBufferGetSampleAttachmentsArray(
+        sample_buffer: *const c_void,
+        create_if_necessary: u8,
+    ) -> *const c_void;
+    fn CFArrayGetCount(the_array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+    fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
+}
+
+/// Returns the ScreenCaptureKit frame status from the sample buffer attachments, if present.
+/// 0 = Complete, 1 = Idle (window did not redraw), 2 = Started.
+unsafe fn sample_frame_status(sample_buffer: &CMSampleBuffer) -> Option<i32> {
+    let attachments =
+        CMSampleBufferGetSampleAttachmentsArray(sample_buffer as *const _ as *const c_void, 0);
+    if attachments.is_null() || CFArrayGetCount(attachments) <= 0 {
+        return None;
+    }
+    let dict = CFArrayGetValueAtIndex(attachments, 0);
+    if dict.is_null() {
+        return None;
+    }
+    let key = SCStreamFrameInfoStatus as *const _ as *const c_void;
+    let value = CFDictionaryGetValue(dict, key);
+    if value.is_null() {
+        return None;
+    }
+    let mut status: i32 = 0;
+    // kCFNumberSInt32Type = 3
+    if CFNumberGetValue(value, 3, &mut status as *mut i32 as *mut c_void) == 0 {
+        return None;
+    }
+    Some(status)
 }
 
 pub struct CapturedFrame {
@@ -62,6 +95,12 @@ define_class!(
             output_type: SCStreamOutputType,
         ) {
             if output_type != SCStreamOutputType::Screen {
+                return;
+            }
+            // Skip only Idle frames (status == 1, window did not redraw). Complete (0),
+            // Started (2), and missing status are always accepted so startup never stalls and
+            // capped 30/40 FPS sources deliver exact, jitter-free frames.
+            if unsafe { sample_frame_status(sample_buffer) } == Some(1) {
                 return;
             }
             let Some(image_buf) = sample_buffer.image_buffer() else {

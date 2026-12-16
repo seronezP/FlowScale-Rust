@@ -34,11 +34,11 @@ Native macOS port of FlowScale written in Rust, using **Apple Metal** compute sh
 
 ## Critical macOS & Metal Rules (Do Not Break)
 1. **Language:** All code, comments, logs, HUD text, and documentation must be in English.
-2. **Zero-Copy & Retina Sharpness:** Always capture at `window.scale_factor()` (`pixel_w, pixel_h`) so Retina sharpness is preserved, while `NeuralFlowGen` runs internally on a compact `320x180` (`flow_scale = 0.5`) FP16 grid to prevent M1 thermal throttling.
+2. **Zero-Copy & Retina Sharpness:** Always capture at `window.scale_factor()` (`pixel_w, pixel_h`) so Retina sharpness is preserved, while `NeuralFlowGen` runs internally on a compact `480x270` (`flow_scale = 0.75`) FP16 grid (rounded up to multiples of 16) to balance motion accuracy and M1 thermal budget.
 3. **Metal Texture Aliasing & Threadgroup Memory:**
    - Never bind the same `MTLTexture` as both `access::read`/`sample` and `access::write` in a single compute dispatch.
    - Always pass valid dummy textures (`&self.prior`, `&self.flow_out`, `&self.mask_out`) instead of `None` to active shader texture slots in `neural_flow.metal`.
    - Declare `threadgroup` arrays at the top scope of `kernel` functions, never inside `if` branches.
-   - Always call `cmd.waitUntilCompleted()` after `NeuralFlowGen::generate` before `Presenter` reads `out_tex` to prevent frame flickering.
+   - Do NOT call `cmd.waitUntilCompleted()` after `NeuralFlowGen::generate`; `Presenter` submits to the same `MTLCommandQueue`, so GPU ordering is guaranteed and `out_tex` / `out_tex_b` are double-buffered (the CPU must never block on the GPU).
 4. **Coordinate Systems:** `ScreenCaptureKit` and `CGWindowListCopyWindowInfo` use top-left origin (`Y` down); AppKit `NSWindow::setFrame` uses bottom-left origin (`Y` up). Always convert via `snap_to_sc_rect` with `display: false`.
 5. **Context Discipline for Local Agents:** Never scan `/reference_neural` or `target/`. Read only the specific source files required for the task.

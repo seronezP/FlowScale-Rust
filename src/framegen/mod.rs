@@ -39,7 +39,7 @@ impl FrameGen {
             artifact_sup,
         )?;
 
-        let mut neural = NeuralFlowGen::try_load(&device, queue, src_w, src_h, 0.5).ok();
+        let mut neural = NeuralFlowGen::try_load(&device, queue, src_w, src_h, 0.75).ok();
         if let Some(n) = &mut neural {
             n.performance_mode = quality == FgQuality::Performance;
         }
@@ -89,7 +89,18 @@ impl FrameGen {
     }
 
     /// Submits a new real frame to the GPU and invalidates the neural pyramid.
+    ///
+    /// When the neural engine is active the classic brightness pyramid and optical-flow passes
+    /// are never consumed, so only the frame copy (plus ping-pong swap) is performed.
     pub fn on_new_real_frame(&mut self, src_rgba: &ProtocolObject<dyn MTLTexture>) {
+        if self.use_neural {
+            self.classic.copy_real_frame(src_rgba);
+            if let Some(n) = &mut self.neural {
+                n.invalidate_pyramid();
+            }
+            return;
+        }
+
         self.classic.on_new_real_frame(src_rgba);
         if let Some(n) = &mut self.neural {
             n.invalidate_pyramid();

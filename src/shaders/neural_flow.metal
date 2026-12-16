@@ -1,6 +1,12 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Threadgroup footprint of `neural_flow`; must match `dispatch_flow` in src/neural/gpu.rs.
+#define NF_TILE_TG   16
+// One pixel of halo on every side for the 3x3 convolution.
+#define NF_TILE_DIM  (NF_TILE_TG + 2)
+#define NF_TILE_N    (NF_TILE_DIM * NF_TILE_DIM)
+
 struct NeuralCb {
     uint2 dstSize;
     uint2 srcSize;
@@ -32,6 +38,24 @@ static inline float2 scale_uv(float2 uv, uint2 sz, uint2 arrSize) {
     return clamp(uv * scale, minUv, max(minUv, maxUv));
 }
 
+// 2x2 box-filter sample: four bilinear taps at (+/-0.25, +/-0.25) texels around `uv`, averaged.
+// A single bilinear tap only reads 2x2 texels around the sample point and aliases badly on
+// minified detail (grass, foliage, block edges); the 4-tap box spreads the footprint to
+// eliminate that Retina downsampling shimmer.
+static inline float3 sample_box2x2(
+    texture2d<float, access::sample> tex,
+    sampler sam,
+    float2 uv,
+    float2 texel)
+{
+    const float2 o = 0.25f * texel;
+    const float3 s0 = tex.sample(sam, uv + float2(-o.x, -o.y), level(0.0f)).rgb;
+    const float3 s1 = tex.sample(sam, uv + float2( o.x, -o.y), level(0.0f)).rgb;
+    const float3 s2 = tex.sample(sam, uv + float2(-o.x,  o.y), level(0.0f)).rgb;
+    const float3 s3 = tex.sample(sam, uv + float2( o.x,  o.y), level(0.0f)).rgb;
+    return 0.25f * (s0 + s1 + s2 + s3);
+}
+
 kernel void neural_flow(
     texture2d<float, access::sample>         prevTex   [[texture(0)]],
     texture2d<float, access::sample>         curTex    [[texture(1)]],
@@ -50,11 +74,11 @@ kernel void neural_flow(
     uint  gidx                                         [[thread_index_in_threadgroup]])
 {
 
-    threadgroup half4 sTile[100];
+    threadgroup half4 sTile[NF_TILE_N];
     const int2 p    = int2(dt.xy);
     const int2 maxP = int2(cb.dstSize) - 1;
 
-    // mode 1: 3x3 convolution with half4 dot() + threadgroup 10x10 tile
+    // mode 1: 3x3 convolution with half4 dot() + threadgroup halo tile
     if (cb.mode == 1) {
         const uint os        = gid.z;
         const uint outSlices = (cb.outCh + 3) / 4;
@@ -62,18 +86,13 @@ kernel void neural_flow(
         half4 acc = (os < outSlices) ? half4(weights[cb.bOff + os]) : half4(0.0h);
 
         const uint inSlices   = (cb.inCh + 3) / 4;
-        const int2 tileOrigin = int2(gid.xy) * 8 - 1;
+        const int2 tileOrigin = int2(gid.xy) * NF_TILE_TG - 1;
         const int2 srcMaxP    = int2(cb.srcSize) - 1;
 
         for (uint is = 0; is < inSlices; ++is) {
-            if (gidx < 64) {
-                int2 lp = int2(gidx % 10, gidx / 10);
-                sTile[gidx] = half4(read_ch4(srcRead, tileOrigin + lp, srcMaxP, is));
-            }
-            if (gidx < 36) {
-                uint idx2 = gidx + 64;
-                int2 lp2  = int2(idx2 % 10, idx2 / 10);
-                sTile[idx2] = half4(read_ch4(srcRead, tileOrigin + lp2, srcMaxP, is));
+            for (uint i = gidx; i < NF_TILE_N; i += NF_TILE_TG * NF_TILE_TG) {
+                const int2 lp = int2(int(i) % NF_TILE_DIM, int(i) / NF_TILE_DIM);
+                sTile[i] = half4(read_ch4(srcRead, tileOrigin + lp, srcMaxP, is));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -85,7 +104,7 @@ kernel void neural_flow(
             for (uint ky = 0; ky < 3; ++ky) {
                 for (uint kx = 0; kx < 3; ++kx) {
                     const uint kIdx = ky * 3 + kx;
-                    half4 v = sTile[(gt.y + ky) * 10 + (gt.x + kx)];
+                    half4 v = sTile[(gt.y + ky) * NF_TILE_DIM + (gt.x + kx)];
                     if (oc0 + 0 < cb.outCh) acc.x += dot(v, half4(weights[row0 + kIdx]));
                     if (oc0 + 1 < cb.outCh) acc.y += dot(v, half4(weights[row1 + kIdx]));
                     if (oc0 + 2 < cb.outCh) acc.z += dot(v, half4(weights[row2 + kIdx]));
@@ -109,8 +128,9 @@ kernel void neural_flow(
     const float2 fullTexel = 1.0f / float2(cb.fullSize);
 
     if (cb.mode == 0) {
-        float3 a = prevTex.sample(samLinear, uv, level(0.0f)).rgb;
-        float3 b = curTex.sample(samLinear, uv, level(0.0f)).rgb;
+        // 2x2 anti-aliased downsampling of the full-res capture pair.
+        float3 a = sample_box2x2(prevTex, samLinear, uv, fullTexel);
+        float3 b = sample_box2x2(curTex, samLinear, uv, fullTexel);
         float3 d = abs(a - b);
         dstArr.write(float4(a, b.r), dt.xy, 0);
         dstArr.write(float4(b.gb, d.rg), dt.xy, 1);

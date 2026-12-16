@@ -40,7 +40,45 @@ kernel void warp_blend(
         return;
     }
 
-    const float2 F = clamp(flowData.xy, -cb.flowClamp, cb.flowClamp);
+    // Confidence-weighted 3x3 spatial smoothing of the flow field.
+    //
+    // The flow grid is coarse (one vector per `gridStep` pixels), so a single wrong block
+    // match used to own a whole square of the output and tear foliage, terrain edges and UI
+    // borders into hard blocks. Averaging the neighbouring vectors, weighted by their match
+    // confidence and by distance, lets the surrounding correct vectors outvote an isolated
+    // outlier before it is ever used to warp the frame.
+    const float2 flowTexel =
+        float2(1.0f / float(flowTex.get_width()), 1.0f / float(flowTex.get_height()));
+    float2 flowSum = flowData.xy * (1.0f + 2.0f * flowConfidence);
+    float weightSum = 1.0f + 2.0f * flowConfidence;
+    for (int oy = -1; oy <= 1; ++oy) {
+        for (int ox = -1; ox <= 1; ++ox) {
+            if (ox == 0 && oy == 0) continue;
+            const float2 nUv = uv + float2(float(ox), float(oy)) * flowTexel;
+            const float4 nData = flowTex.sample(samLinear, nUv, level(0.0f));
+            const float nConf = saturate(nData.z);
+            // Diagonals get half the weight of the 4-neighbours (Gaussian-like falloff).
+            const float spatial = (ox != 0 && oy != 0) ? 0.5f : 1.0f;
+            const float w = nConf * spatial;
+            flowSum += clamp(nData.xy, -cb.flowClamp, cb.flowClamp) * w;
+            weightSum += w;
+        }
+    }
+    const float2 smoothedFlow = (weightSum > 1e-4f) ? (flowSum / weightSum) : flowData.xy;
+
+    float2 F = clamp(smoothedFlow, -cb.flowClamp, cb.flowClamp);
+
+    // Static HUD / crosshair protection: pixels that barely change between the two real frames
+    // while the flow field reports large motion belong to a static overlay (HUD, text,
+    // crosshair, held item) over a moving background. Attenuate the flow toward zero so the
+    // blend samples those pixels in place and they stay razor sharp.
+    const float3 prevCenter = texPrev.read(pixel).rgb;
+    const float3 curCenter  = texCur.read(pixel).rgb;
+    const float staticDiff  = length(curCenter - prevCenter);
+    if (staticDiff < 0.015f && length(F) > 2.5f) {
+        F *= saturate(staticDiff / 0.015f);
+    }
+
     const float2 uvCur = uv - F * (1.0f - t) * texel;
 
     if (t > 1.0f) {

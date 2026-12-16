@@ -84,8 +84,10 @@ impl NeuralFlowGen {
             .ok_or("Failed to create linear sampler")?;
 
         let s = flow_scale.clamp(0.25, 1.0);
-        let arr_w = ((640.0 * s).round() as u32).max(64);
-        let arr_h = ((360.0 * s).round() as u32).max(36);
+        // Round the flow grid up to multiples of 16 so all 5 pyramid levels
+        // (w2, w4, w8, w16, w32) align cleanly without fractional drift.
+        let arr_w = ((((640.0 * s).round() as u32).max(64) + 15) / 16) * 16;
+        let arr_h = ((((360.0 * s).round() as u32).max(64) + 15) / 16) * 16;
         let max_slices = ((w.base_ch.max(w.b2_mid_ch).max(18) + 3) / 4) as usize;
 
         let feat_a = gpu::make_array_tex(device, arr_w, arr_h, max_slices)?;
@@ -523,10 +525,14 @@ impl NeuralFlowGen {
             out_tex,
             self.full_w,
             self.full_h,
+            t_param,
         );
 
+        // No `waitUntilCompleted()` here: `Presenter` submits to this same `MTLCommandQueue`, so
+        // GPU execution order guarantees the warp pass finishes before the drawable is sampled.
+        // `out_tex` / `out_tex_b` are double-buffered, so the CPU never rewrites a texture that is
+        // still being read by an in-flight command buffer.
         cmd.commit();
-        cmd.waitUntilCompleted();
         out_tex
     }
     fn base_cb(&self, dw: u32, dh: u32, mode: u32, t_param: f32) -> NeuralCb {
