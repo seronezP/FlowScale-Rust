@@ -1,7 +1,4 @@
 use std::ffi::c_void;
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
 use std::ptr::NonNull;
 
 use objc2::rc::Retained;
@@ -16,6 +13,8 @@ use objc2_metal::{
 use crate::shaders::{
     compile_kernel, NEURAL_FLOW_KERNEL, NEURAL_FLOW_SHADER, NEURAL_WARP_KERNEL, NEURAL_WARP_SHADER,
 };
+
+use super::weights;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -80,66 +79,14 @@ impl NeuralFlowGen {
         full_h: u32,
         flow_scale: f32,
     ) -> Result<Self, String> {
-        let candidates = [
-            "models/neural_hlsl_weights.bin",
-            "neural_hlsl_weights.bin",
-            "reference_neural/src/neural/models/neural_hlsl_weights.bin",
-        ];
-        let found = candidates
-            .iter()
-            .find(|p| Path::new(p).exists())
-            .ok_or_else(|| "neural_hlsl_weights.bin not found".to_string())?;
-
-        let mut file = File::open(found).map_err(|e| format!("Failed to open {}: {}", found, e))?;
-        let mut magic = [0u8; 4];
-        file.read_exact(&mut magic)
-            .map_err(|e| format!("Failed to read FSNW magic: {}", e))?;
-        if &magic != b"FSNW" {
-            return Err("Invalid magic header (expected FSNW)".to_string());
-        }
-
-        let mut hdr_bytes = [0u8; 20];
-        file.read_exact(&mut hdr_bytes)
-            .map_err(|e| format!("Failed to read FSNW header: {}", e))?;
-        let version = u32::from_le_bytes(hdr_bytes[0..4].try_into().unwrap());
-        let scales = u32::from_le_bytes(hdr_bytes[4..8].try_into().unwrap());
-        let base_ch = u32::from_le_bytes(hdr_bytes[8..12].try_into().unwrap());
-        let b2_mid_ch = u32::from_le_bytes(hdr_bytes[12..16].try_into().unwrap());
-        let vec4_count = u32::from_le_bytes(hdr_bytes[16..20].try_into().unwrap());
-
-        if version != 3
-            || !(3..=5).contains(&scales)
-            || base_ch == 0
-            || base_ch > 32
-            || b2_mid_ch == 0
-            || b2_mid_ch > 32
-            || vec4_count == 0
-        {
-            return Err(format!(
-                "Unsupported FSNW header: v={} scales={} base={} b2={} vec4={}",
-                version, scales, base_ch, b2_mid_ch, vec4_count
-            ));
-        }
-
-        let expected = expected_vec4_count(scales, base_ch, b2_mid_ch);
-        if vec4_count != expected {
-            return Err(format!(
-                "FSNW vec4 count mismatch: got {}, expected {}",
-                vec4_count, expected
-            ));
-        }
-
-        let byte_len = (vec4_count as usize) * 16;
-        let mut raw_weights = vec![0u8; byte_len];
-        file.read_exact(&mut raw_weights)
-            .map_err(|e| format!("Truncated FSNW weights: {}", e))?;
+        let w = weights::load_fsnw_weights()?;
 
         let weights_buf = unsafe {
-            let ptr = NonNull::new_unchecked(raw_weights.as_ptr() as *mut c_void);
+            let ptr = NonNull::new_unchecked(w.raw_bytes.as_ptr() as *mut c_void);
             device
                 .newBufferWithBytes_length_options(
                     ptr,
-                    byte_len,
+                    w.raw_bytes.len(),
                     MTLResourceOptions::StorageModeShared,
                 )
                 .ok_or("Failed to allocate MTLBuffer for neural weights")?
@@ -166,7 +113,7 @@ impl NeuralFlowGen {
         let s = flow_scale.clamp(0.25, 1.0);
         let arr_w = ((640.0 * s).round() as u32).max(64);
         let arr_h = ((360.0 * s).round() as u32).max(36);
-        let max_slices = ((base_ch.max(b2_mid_ch).max(18) + 3) / 4) as usize;
+        let max_slices = ((w.base_ch.max(w.b2_mid_ch).max(18) + 3) / 4) as usize;
 
         let feat_a = make_array_tex(device, arr_w, arr_h, max_slices)?;
         let feat_b = make_array_tex(device, arr_w, arr_h, max_slices)?;
@@ -178,7 +125,7 @@ impl NeuralFlowGen {
 
         println!(
             "Neural FlowMaskLite loaded: v{} ({} scales, base_ch={}, b2_mid={}, grid={}x{}) from {}",
-            version, scales, base_ch, b2_mid_ch, arr_w, arr_h, found
+            3u32, w.scales, w.base_ch, w.b2_mid_ch, arr_w, arr_h, w.path
         );
 
         Ok(Self {
@@ -198,9 +145,9 @@ impl NeuralFlowGen {
             full_h,
             arr_w,
             arr_h,
-            scales,
-            base_ch,
-            b2_mid_ch,
+            scales: w.scales,
+            base_ch: w.base_ch,
+            b2_mid_ch: w.b2_mid_ch,
             prior_w: arr_w / 2,
             prior_h: arr_h / 2,
             pyramid_valid: false,
@@ -335,19 +282,7 @@ impl NeuralFlowGen {
                     false,
                 );
                 a_is_src = true;
-                self.run_block(
-                    &cmd,
-                    prev_tex,
-                    cur_tex,
-                    w8,
-                    h8,
-                    10,
-                    self.base_ch,
-                    5,
-                    &mut off,
-                    2,
-                    &mut a_is_src,
-                );
+                self.run_block(&cmd, prev_tex, cur_tex, w8, h8, 10, self.base_ch, 5, &mut off, 2, &mut a_is_src);
                 self.save_prior(&cmd, a_is_src, w8, h8);
             }
 
@@ -474,23 +409,23 @@ impl NeuralFlowGen {
                 self.prior_w = w2;
                 self.prior_h = h2;
             } else {
-                skip_block(18, self.b2_mid_ch, 5, &mut off);
+                weights::skip_block(18, self.b2_mid_ch, 5, &mut off);
                 self.prior_w = w4;
                 self.prior_h = h4;
             }
             self.pyramid_valid = true;
         } else {
             if self.scales == 5 {
-                skip_block(10, self.base_ch, 5, &mut off);
-                skip_block(18, self.base_ch, 5, &mut off);
-                skip_block(18, self.base_ch, 5, &mut off);
+                weights::skip_block(10, self.base_ch, 5, &mut off);
+                weights::skip_block(18, self.base_ch, 5, &mut off);
+                weights::skip_block(18, self.base_ch, 5, &mut off);
             } else if self.scales == 4 {
-                skip_block(10, self.base_ch, 5, &mut off);
-                skip_block(18, self.base_ch, 5, &mut off);
+                weights::skip_block(10, self.base_ch, 5, &mut off);
+                weights::skip_block(18, self.base_ch, 5, &mut off);
             } else {
-                skip_block(10, self.base_ch, 5, &mut off);
+                weights::skip_block(10, self.base_ch, 5, &mut off);
             }
-            skip_block(18, self.b2_mid_ch, 5, &mut off);
+            weights::skip_block(18, self.b2_mid_ch, 5, &mut off);
         }
 
         let mut prep_ref = self.base_cb(w4, h4, 5, t_param);
@@ -779,43 +714,6 @@ impl NeuralFlowGen {
         }
         blit.endEncoding();
     }
-}
-
-fn block_vec4s(cin: u32, cmid: u32, cout: u32) -> u32 {
-    let in_s = (cin + 3) / 4;
-    let mid_s = (cmid + 3) / 4;
-    let out_s = (cout + 3) / 4;
-    (mid_s + cmid * in_s * 9)
-        + (mid_s + mid_s * 9)
-        + (mid_s + cmid * mid_s)
-        + (out_s + cout * mid_s * 9)
-}
-
-fn expected_vec4_count(scales: u32, base_ch: u32, b2_mid_ch: u32) -> u32 {
-    match scales {
-        5 => {
-            block_vec4s(10, base_ch, 5)
-                + block_vec4s(18, base_ch, 5)
-                + block_vec4s(18, base_ch, 5)
-                + block_vec4s(18, b2_mid_ch, 5)
-                + block_vec4s(12, base_ch, 4)
-        }
-        4 => {
-            block_vec4s(10, base_ch, 5)
-                + block_vec4s(18, base_ch, 5)
-                + block_vec4s(18, b2_mid_ch, 5)
-                + block_vec4s(12, base_ch, 4)
-        }
-        _ => {
-            block_vec4s(10, base_ch, 5)
-                + block_vec4s(18, b2_mid_ch, 5)
-                + block_vec4s(12, base_ch, 4)
-        }
-    }
-}
-
-fn skip_block(cin: u32, cmid: u32, cout: u32, off: &mut u32) {
-    *off += block_vec4s(cin, cmid, cout);
 }
 
 fn make_2d_tex(
