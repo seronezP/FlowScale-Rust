@@ -40,6 +40,8 @@ struct FlowScaleApp {
     overlay_mode: bool,
     split_screen: bool,
     cap_30fps: bool,
+    target_window_id: u32,
+    target_pid: i32,
     last_capture_time: f64,
     last_bounds_sync: Instant,
 }
@@ -61,6 +63,8 @@ impl FlowScaleApp {
             overlay_mode: false,
             split_screen: false,
             cap_30fps: false,
+            target_window_id: 0,
+            target_pid: 0,
             last_capture_time: 0.0,
             last_bounds_sync: Instant::now(),
         }
@@ -142,8 +146,10 @@ impl ApplicationHandler for FlowScaleApp {
             })
             .expect("No suitable target window found");
         let label = format!("{} — {}", target_info.app_name, target_info.title);
+        self.target_window_id = target_info.window_id;
+        self.target_pid = target_info.owner_pid;
         println!(
-            "Capturing: {} ({}x{}) | Hotkeys: [F: Overlay, Space: Mode, Q: Quality, V: Split, C: 30fps Cap]",
+            "Capturing: {} ({}x{}) | Hotkeys: [F6: Overlay, F7: Mode, F8: Engine, F9: Quality, F10: Split, Ctrl+Q: Quit]",
             label, target_info.width, target_info.height
         );
 
@@ -191,28 +197,24 @@ impl ApplicationHandler for FlowScaleApp {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 match event.logical_key {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("f") => {
+                    Key::Named(NamedKey::F6) => {
                         self.toggle_overlay_mode();
                     }
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("v") => {
-                        self.split_screen = !self.split_screen;
-                    }
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("c") => {
-                        self.cap_30fps = !self.cap_30fps;
-                        self.rebuild_pacer();
-                    }
-                    Key::Named(NamedKey::Space) => {
+                    Key::Named(NamedKey::F7) => {
                         self.settings.fg_mode = match self.settings.fg_mode {
                             FgMode::Off => FgMode::X2,
                             FgMode::X2 => FgMode::X3,
                             FgMode::X3 => FgMode::X4,
-                            FgMode::X4 => FgMode::Neural,
-                            FgMode::Neural => FgMode::Classic,
-                            FgMode::Classic => FgMode::Off,
+                            FgMode::X4 => FgMode::Off,
                         };
                         self.rebuild_pacer();
                     }
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("q") => {
+                    Key::Named(NamedKey::F8) => {
+                        if let Some(fg) = &mut self.framegen {
+                            fg.use_neural = !fg.use_neural;
+                        }
+                    }
+                    Key::Named(NamedKey::F9) => {
                         self.settings.fg_quality = match self.settings.fg_quality {
                             FgQuality::Performance => FgQuality::Balanced,
                             FgQuality::Balanced => FgQuality::Quality,
@@ -224,6 +226,13 @@ impl ApplicationHandler for FlowScaleApp {
                                 self.settings.artifact_suppression,
                             );
                         }
+                    }
+                    Key::Named(NamedKey::F10) => {
+                        self.split_screen = !self.split_screen;
+                    }
+                    Key::Character(ref c) if c.eq_ignore_ascii_case("c") => {
+                        self.cap_30fps = !self.cap_30fps;
+                        self.rebuild_pacer();
                     }
                     _ => {}
                 }
@@ -242,9 +251,7 @@ impl ApplicationHandler for FlowScaleApp {
                                 FgMode::Off => FgMode::X2,
                                 FgMode::X2 => FgMode::X3,
                                 FgMode::X3 => FgMode::X4,
-                                FgMode::X4 => FgMode::Neural,
-                                FgMode::Neural => FgMode::Classic,
-                                FgMode::Classic => FgMode::Off,
+                                FgMode::X4 => FgMode::Off,
                             };
                             self.rebuild_pacer();
                         }
@@ -278,11 +285,15 @@ impl ApplicationHandler for FlowScaleApp {
                     return;
                 };
 
-                if self.overlay_mode && self.last_bounds_sync.elapsed().as_millis() >= 150 {
-                    if let Some(win) = &self.window {
+                if self.overlay_mode && self.last_bounds_sync.elapsed().as_millis() >= 33 {
+                    if let (Some(win), Some(capture)) = (&self.window, &self.capture) {
                         let (x, y, w, h) = capture.target_bounds();
-                        win.set_outer_position(LogicalPosition::new(x, y));
-                        let _ = win.request_inner_size(LogicalSize::new(w, h));
+                        overlay::sync_overlay_with_target(
+                            win,
+                            self.target_window_id,
+                            self.target_pid,
+                            (x, y, w, h),
+                        );
                     }
                     self.last_bounds_sync = Instant::now();
                 }

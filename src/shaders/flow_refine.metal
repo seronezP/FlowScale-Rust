@@ -101,8 +101,8 @@ kernel void flow_refine(
         subY = clamp(0.5f * (t1 - t2) / denY, -0.5f, 0.5f);
     }
 
-    const float uniqueness = saturate((second - best) * 40.0f);
-    const float textureConfidence = saturate(PatchEnergyHalf(texCur, center, hi) * 42.0f);
+    const float uniqueness = saturate((second - best) * 20.0f);
+    const float textureConfidence = saturate(PatchEnergyHalf(texCur, center, hi) * 28.0f);
     const float matchConfidence = saturate(1.0f - best / 2.1f);
     const float refinedConfidence = uniqueness * textureConfidence * matchConfidence;
     const float confidence = min(prior.z, refinedConfidence);

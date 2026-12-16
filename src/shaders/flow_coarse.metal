@@ -80,8 +80,8 @@ kernel void flow_coarse(
         }
     }
 
-    const float uniqueness = saturate((second - best) * 45.0f);
-    const float textureConfidence = saturate(PatchEnergy(texCur, center, hi) * 48.0f);
+    const float uniqueness = saturate((second - best) * 24.0f);
+    const float textureConfidence = saturate(PatchEnergy(texCur, center, hi) * 32.0f);
     const float matchConfidence = saturate(1.0f - best / 1.65f);
     const float confidence = uniqueness * textureConfidence * matchConfidence;
 

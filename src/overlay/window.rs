@@ -61,7 +61,7 @@ pub fn snap_to_sc_rect(window: &Window, sc_x: f64, sc_y: f64, sc_w: f64, sc_h: f
             NSPoint::new(sc_x, cocoa_y),
             NSSize::new(sc_w.max(1.0), sc_h.max(1.0)),
         );
-        let _: () = msg_send![ns_window, setFrame: target_rect, display: true];
+        let _: () = msg_send![ns_window, setFrame: target_rect, display: false];
     }
 }
 
@@ -77,8 +77,8 @@ pub fn update_hud_text(window: &Window, text: &str) {
         let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
         let view_bounds: NSRect = msg_send![ns_view, bounds];
         let hud_rect = NSRect::new(
-            NSPoint::new(12.0, (view_bounds.size.height - 34.0).max(4.0)),
-            NSSize::new(680.0, 24.0),
+            NSPoint::new(12.0, (view_bounds.size.height - 54.0).max(4.0)),
+            NSSize::new(780.0, 44.0),
         );
 
         let ns_text = NSString::from_str(text);
@@ -100,6 +100,8 @@ pub fn update_hud_text(window: &Window, text: &str) {
         let _: () = msg_send![label, setDrawsBackground: true];
         let _: () = msg_send![label, setEditable: false];
         let _: () = msg_send![label, setSelectable: false];
+        let cell: *mut AnyObject = msg_send![label, cell];
+        let _: () = msg_send![cell, setWraps: true];
 
         let color_cls = AnyClass::get(c"NSColor").unwrap();
         let bg: *mut AnyObject = msg_send![color_cls, colorWithRed: 0.05f64, green: 0.05f64, blue: 0.08f64, alpha: 0.72f64];

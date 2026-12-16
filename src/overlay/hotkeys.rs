@@ -12,12 +12,73 @@ pub enum GlobalHotkey {
 }
 
 static HOTKEY_QUEUE: OnceLock<Mutex<Vec<GlobalHotkey>>> = OnceLock::new();
+static HOTKEY_HELD: OnceLock<Mutex<[bool; 6]>> = OnceLock::new();
+
+const HOTKEY_CODES: [u16; 6] = [97, 98, 100, 101, 109, 12];
+const HOTKEY_ACTIONS: [GlobalHotkey; 6] = [
+    GlobalHotkey::ToggleOverlay, // F6
+    GlobalHotkey::CycleMode,     // F7
+    GlobalHotkey::ToggleNeural,  // F8
+    GlobalHotkey::CycleQuality,  // F9
+    GlobalHotkey::ToggleSplit,   // F10
+    GlobalHotkey::Quit,          // Ctrl + Q
+];
 
 fn hotkey_queue() -> &'static Mutex<Vec<GlobalHotkey>> {
     HOTKEY_QUEUE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+fn hotkey_held() -> &'static Mutex<[bool; 6]> {
+    HOTKEY_HELD.get_or_init(|| Mutex::new([false; 6]))
+}
+
+fn hotkey_index_for_keycode(keycode: i64) -> Option<usize> {
+    HOTKEY_CODES.iter().position(|&code| code as i64 == keycode)
+}
+
+fn edge_press(idx: usize) {
+    if let Ok(mut held) = hotkey_held().lock() {
+        if held[idx] {
+            return;
+        }
+        held[idx] = true;
+    }
+    if let Ok(mut q) = hotkey_queue().lock() {
+        q.push(HOTKEY_ACTIONS[idx]);
+    }
+}
+
+fn edge_release(idx: usize) {
+    if let Ok(mut held) = hotkey_held().lock() {
+        held[idx] = false;
+    }
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
+}
+
 pub fn drain_global_hotkeys() -> Vec<GlobalHotkey> {
+    for idx in 0..HOTKEY_CODES.len() {
+        let code = HOTKEY_CODES[idx];
+        let down = unsafe {
+            let key_down = CGEventSourceKeyState(0, code) || CGEventSourceKeyState(1, code);
+            if idx == HOTKEY_ACTIONS.len() - 1 {
+                // Ctrl + Q: require the Control modifier flag.
+                let flags = CGEventSourceFlagsState(0) | CGEventSourceFlagsState(1);
+                key_down && (flags & 0x00040000) != 0
+            } else {
+                key_down
+            }
+        };
+        if down {
+            edge_press(idx);
+        } else {
+            edge_release(idx);
+        }
+    }
     let mut q = hotkey_queue().lock().unwrap();
     std::mem::take(&mut *q)
 }
@@ -55,39 +116,43 @@ unsafe extern "C" fn event_tap_callback(
     event: *mut c_void,
     _user_info: *mut c_void,
 ) -> *mut c_void {
-    // kCGEventKeyDown = 10
-    if event_type == 10 && !event.is_null() {
-        let flags = unsafe { CGEventGetFlags(event) };
-        // kCGEventFlagMaskAlternate (Option key) = 0x00080000
-        if (flags & 0x00080000) != 0 {
-            // kCGKeyboardEventKeycode = 9
-            let keycode = unsafe { CGEventGetIntegerValueField(event, 9) };
-            let action = match keycode {
-                3 => Some(GlobalHotkey::ToggleOverlay), // Option + F
-                49 => Some(GlobalHotkey::CycleMode),    // Option + Space
-                45 => Some(GlobalHotkey::ToggleNeural), // Option + N
-                12 => Some(GlobalHotkey::CycleQuality), // Option + Q
-                9 => Some(GlobalHotkey::ToggleSplit),   // Option + V
-                53 => Some(GlobalHotkey::Quit),         // Option + Esc
-                _ => None,
-            };
-            if let Some(cmd) = action {
-                if let Ok(mut q) = hotkey_queue().lock() {
-                    q.push(cmd);
-                }
+    // kCGEventKeyDown = 10, kCGEventKeyUp = 11
+    if (event_type == 10 || event_type == 11) && !event.is_null() {
+        // kCGKeyboardEventKeycode = 9
+        let keycode = unsafe { CGEventGetIntegerValueField(event, 9) };
+        let Some(idx) = hotkey_index_for_keycode(keycode) else {
+            return event;
+        };
+        if event_type == 11 {
+            edge_release(idx);
+            return event;
+        }
+        if idx == HOTKEY_ACTIONS.len() - 1 {
+            // kCGEventFlagMaskControl = 0x00040000
+            let flags = unsafe { CGEventGetFlags(event) };
+            if (flags & 0x00040000) == 0 {
+                return event;
             }
         }
+        edge_press(idx);
     }
     event
 }
 
-/// Starts a background listen-only CGEventTap for Option + Key hotkeys across all apps
+/// Starts a background listen-only CGEventTap for F6-F10 and Ctrl+Q hotkeys across all apps
 pub fn start_global_hotkeys() {
     unsafe {
-        // tap = 0 (kCGHIDEventTap), place = 0 (HeadInsert), options = 1 (ListenOnly), mask = 1 << 10 (KeyDown)
-        let tap = CGEventTapCreate(0, 0, 1, 1 << 10, event_tap_callback, std::ptr::null_mut());
+        // tap = 0 (kCGHIDEventTap), place = 0 (HeadInsert), options = 1 (ListenOnly), mask = KeyDown | KeyUp
+        let tap = CGEventTapCreate(
+            0,
+            0,
+            1,
+            (1 << 10) | (1 << 11),
+            event_tap_callback,
+            std::ptr::null_mut(),
+        );
         if tap.is_null() {
-            eprintln!("Warning: CGEventTapCreate returned null (grant Input Monitoring / Accessibility permission to terminal/app for Option+Key hotkeys).");
+            eprintln!("Warning: CGEventTapCreate returned null (grant Input Monitoring / Accessibility permission to terminal/app for F6-F10 and Ctrl+Q hotkeys).");
             return;
         }
         let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);

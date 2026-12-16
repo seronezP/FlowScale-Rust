@@ -74,12 +74,12 @@ impl Telemetry {
             self.smoothed_gen_ms * (1.0 - GEN_MS_SMOOTHING) + window_gen_ms * GEN_MS_SMOOTHING
         };
 
-        let engine_tag = if use_neural { "[NEURAL]" } else { "[CLASSIC]" };
+        let engine_tag = if use_neural { "NEURAL" } else { "CLASSIC" };
         let cap_tag = if cap_30fps { "30cap" } else { "uncap" };
         let split_tag = if split_screen { " | SPLIT" } else { "" };
 
         let hud_str = format!(
-            "FlowScale [{} | {} | {} | {}{}] In: {:.1} -> Out: {:.1} FPS (Gen: +{:.1}) GPU: {:.2}ms",
+            "FlowScale [{} | {} | {}] | {}{}\nFPS: {:.1} -> {:.1} (+{:.1} gen) | GPU: {:.1}ms | F6: Overlay | F7: Mode | F8: Engine | F9: Qual | F10: Split",
             mode_name,
             engine_tag,
             quality_name,

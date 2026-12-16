@@ -231,7 +231,7 @@ impl ScreenCapture {
             config.setWidth(pixel_width as usize);
             config.setHeight(pixel_height as usize);
             config.setPixelFormat(0x42475241); // 'BGRA'
-            config.setQueueDepth(3);
+            config.setQueueDepth(2);
             config.setShowsCursor(false);
             let interval = objc2_core_media::CMTime {
                 value: 1,
