@@ -9,7 +9,8 @@ const GEN_MS_SMOOTHING: f32 = 0.3;
 /// Frame counters and HUD formatting for the overlay title text.
 pub struct Telemetry {
     last_update: Instant,
-    captured_frames: u32,
+    source_frames: u32,
+    source_frames_total: u64,
     presented_real: u32,
     presented_gen: u32,
     gen_time_total: Duration,
@@ -21,7 +22,8 @@ impl Telemetry {
     pub fn new() -> Self {
         Self {
             last_update: Instant::now(),
-            captured_frames: 0,
+            source_frames: 0,
+            source_frames_total: 0,
             presented_real: 0,
             presented_gen: 0,
             gen_time_total: Duration::ZERO,
@@ -30,8 +32,15 @@ impl Telemetry {
         }
     }
 
-    pub fn record_capture(&mut self) {
-        self.captured_frames += 1;
+    /// Syncs the monotonic `SCStream` delivered-frame counter. The HUD source
+    /// FPS is based on delivered frames, so it never under-reports when the
+    /// render loop is momentarily behind the capture queue.
+    pub fn sync_source_frames(&mut self, total: u64) {
+        if total > self.source_frames_total {
+            let delta = (total - self.source_frames_total).min(u32::MAX as u64) as u32;
+            self.source_frames = self.source_frames.saturating_add(delta);
+            self.source_frames_total = total;
+        }
     }
 
     pub fn record_real(&mut self) {
@@ -53,13 +62,14 @@ impl Telemetry {
         quality_name: &str,
         cap_30fps: bool,
         split_screen: bool,
+        metalfx_active: bool,
     ) -> Option<String> {
         let elapsed = self.last_update.elapsed().as_secs_f64();
         if elapsed < HUD_INTERVAL_SECS {
             return None;
         }
 
-        let cap_fps = self.captured_frames as f64 / elapsed;
+        let cap_fps = self.source_frames as f64 / elapsed;
         let total_out = (self.presented_real + self.presented_gen) as f64 / elapsed;
         let gen_fps = self.presented_gen as f64 / elapsed;
 
@@ -77,12 +87,14 @@ impl Telemetry {
         let engine_tag = if use_neural { "NEURAL" } else { "CLASSIC" };
         let cap_tag = if cap_30fps { "30cap" } else { "uncap" };
         let split_tag = if split_screen { " | SPLIT" } else { "" };
+        let mfx_tag = if metalfx_active { " | [MFX]" } else { "" };
 
         let hud_str = format!(
-            "FlowScale [{} | {} | {}] | {}{}\nFPS: {:.1} -> {:.1} (+{:.1} gen) | GPU: {:.1}ms | F6: Overlay | F7: Mode | F8: Engine | F9: Qual | F10: Split | F11: 30cap",
+            "FlowScale [{} | {} | {}{}] | {}{}\nFPS: {:.1} -> {:.1} (+{:.1} gen) | GPU: {:.1}ms | F6: Overlay | F7: Mode | F8: Engine | F9: Qual | F10: Split | F11: 30cap",
             mode_name,
             engine_tag,
             quality_name,
+            mfx_tag,
             cap_tag,
             split_tag,
             cap_fps,
@@ -91,7 +103,7 @@ impl Telemetry {
             self.smoothed_gen_ms,
         );
 
-        self.captured_frames = 0;
+        self.source_frames = 0;
         self.presented_real = 0;
         self.presented_gen = 0;
         self.gen_time_total = Duration::ZERO;
@@ -105,5 +117,25 @@ impl Telemetry {
 impl Default for Telemetry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_source_fps_counter_uses_delivered_deltas() {
+        let mut stats = Telemetry::new();
+        stats.sync_source_frames(10);
+        assert_eq!(stats.source_frames, 10);
+        // Re-syncing the same monotonic total must not double count.
+        stats.sync_source_frames(10);
+        assert_eq!(stats.source_frames, 10);
+        stats.sync_source_frames(17);
+        assert_eq!(stats.source_frames, 17);
+        // An older total is ignored rather than subtracting frames.
+        stats.sync_source_frames(12);
+        assert_eq!(stats.source_frames, 17);
     }
 }

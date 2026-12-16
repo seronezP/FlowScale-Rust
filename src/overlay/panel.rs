@@ -175,7 +175,7 @@ unsafe fn build_panel(ns_view: *mut AnyObject) -> PanelHandles {
         ),
         (
             "Scaling",
-            ["Fullscreen + Lanczos-3", "Windowed (No Upscale)", "", ""],
+            ["Fullscreen + MetalFX", "Windowed (No Upscale)", "", ""],
             114.0,
         ),
     ];

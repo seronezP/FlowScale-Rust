@@ -9,6 +9,7 @@ pub mod shaders;
 pub mod telemetry;
 pub mod window_picker;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
@@ -20,13 +21,11 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowId, WindowLevel};
+use winit::window::{Window, WindowId};
 
 use crate::capture::{ScreenCapture, WindowInfo};
 use crate::framegen::FrameGen;
-use crate::overlay::{
-    set_native_overlay, snap_to_sc_rect, PanelAction,
-};
+use crate::overlay::{configure_overlay_window, snap_to_sc_rect, PanelAction};
 use crate::pacer::{PacerMath, TickKind};
 use crate::presenter::Presenter;
 use crate::settings::{FgMode, FgQuality, Settings, UpscaleMode};
@@ -41,7 +40,8 @@ const F6_DEBOUNCE: Duration = Duration::from_millis(200);
 struct FlowScaleApp {
     settings: Settings,
     filter_arg: Option<String>,
-    window: Option<Window>,
+    panel_window: Option<Arc<Window>>,
+    overlay_window: Option<Arc<Window>>,
     device: Option<Retained<ProtocolObject<dyn MTLDevice>>>,
     queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
     presenter: Option<Presenter>,
@@ -68,7 +68,8 @@ impl FlowScaleApp {
         Self {
             settings,
             filter_arg,
-            window: None,
+            panel_window: None,
+            overlay_window: None,
             device: None,
             queue: None,
             presenter: None,
@@ -132,6 +133,16 @@ impl FlowScaleApp {
                 self.settings.fg_quality,
                 self.settings.artifact_suppression,
             );
+        }
+    }
+
+    /// Window that drives the event loop: Control Panel while idle, overlay
+    /// while capturing.
+    fn driver_window(&self) -> Option<&Arc<Window>> {
+        if self.capture.is_some() {
+            self.overlay_window.as_ref()
+        } else {
+            self.panel_window.as_ref()
         }
     }
 
@@ -280,7 +291,10 @@ impl FlowScaleApp {
     }
 
     fn start_capture(&mut self, target_win: Retained<SCWindow>, info: WindowInfo) {
-        let Some(win) = self.window.as_ref() else {
+        let Some(overlay) = self.overlay_window.clone() else {
+            return;
+        };
+        let Some(panel) = self.panel_window.clone() else {
             return;
         };
         let Some(device) = self.device.clone() else {
@@ -292,7 +306,7 @@ impl FlowScaleApp {
             return;
         };
 
-        let scale = win.scale_factor();
+        let scale = overlay.scale_factor();
         let pixel_w = (info.width as f64 * scale).round().max(1.0) as u32;
         let pixel_h = (info.height as f64 * scale).round().max(1.0) as u32;
 
@@ -338,38 +352,44 @@ impl FlowScaleApp {
         self.last_bounds_sync = Instant::now() - FOCUS_CHECK_INTERVAL;
 
         let (x, y, w, h) = self.overlay_bounds();
-        let overlay_scale = self
-            .window
-            .as_ref()
-            .map(|w| w.scale_factor())
-            .unwrap_or(scale);
+        let overlay_scale = overlay.scale_factor();
         let presenter_w = (w * overlay_scale).round().max(1.0) as u32;
         let presenter_h = (h * overlay_scale).round().max(1.0) as u32;
+
+        // Hide the Control Panel and show the dedicated overlay window. This is
+        // the *only* `request_inner_size` in the capture path: calling it from
+        // `RedrawRequested` / the overlay sync path emits `WindowEvent::Resized`
+        // every frame, which re-runs `Presenter::resize` and reallocates the
+        // `CAMetalLayer` drawable, dropping the frame rate.
+        panel.set_visible(false);
+        overlay.set_outer_position(LogicalPosition::new(x, y));
+        let _ = overlay.request_inner_size(LogicalSize::new(w, h));
+        snap_to_sc_rect(&overlay, x, y, w, h);
+        // Size the presenter from the bounds we just requested instead of
+        // `inner_size()`, whose winit-side cache can still hold the pre-snap
+        // geometry. Re-requesting the size here is what used to trigger a
+        // `Resized` -> `setDrawableSize` storm on the overlay.
         if let Some(presenter) = &mut self.presenter {
             presenter.resize(presenter_w, presenter_h, overlay_scale);
         }
-
-        if let Some(win) = &self.window {
-            win.set_decorations(false);
-            win.set_window_level(WindowLevel::AlwaysOnTop);
-            set_native_overlay(win, true);
-            win.set_outer_position(LogicalPosition::new(x, y));
-            let _ = win.request_inner_size(LogicalSize::new(w, h));
-            snap_to_sc_rect(win, x, y, w, h);
-            if let Some(presenter) = &mut self.presenter {
-                let sz = win.inner_size();
-                presenter.resize(sz.width, sz.height, win.scale_factor());
-            }
-            let _ = overlay::sync_control_panel(
-                win,
-                false,
-                &self.settings,
-                self.use_neural,
-                None,
-                true,
-            );
-            overlay::set_hud_visible(win, true);
-        }
+        overlay.set_visible(true);
+        let _ = overlay::sync_control_panel(
+            &panel,
+            false,
+            &self.settings,
+            self.use_neural,
+            None,
+            true,
+        );
+        overlay::set_hud_visible(&overlay, true);
+        overlay::sync_overlay_with_target(
+            &overlay,
+            info.window_id,
+            info.owner_pid,
+            (x, y, w, h),
+            self.settings.fullscreen_scale,
+        );
+        overlay.request_redraw();
 
         let label = format!("{} — {}", info.app_name, info.title);
         println!(
@@ -387,42 +407,23 @@ impl FlowScaleApp {
         self.framegen = None;
         self.last_capture_time = 0.0;
 
-        let (_, _, screen_w, screen_h) = overlay::primary_screen_bounds();
-        let center_x = ((screen_w - PANEL_WINDOW_WIDTH) * 0.5).max(0.0);
-        let center_y = ((screen_h - PANEL_WINDOW_HEIGHT) * 0.5).max(0.0);
-        let scale = self
-            .window
-            .as_ref()
-            .map(|w| w.scale_factor())
-            .unwrap_or(1.0);
-        if let Some(presenter) = &mut self.presenter {
-            presenter.resize(
-                (PANEL_WINDOW_WIDTH * scale).round().max(1.0) as u32,
-                (PANEL_WINDOW_HEIGHT * scale).round().max(1.0) as u32,
-                scale,
-            );
+        if let Some(overlay) = self.overlay_window.clone() {
+            overlay::set_hud_visible(&overlay, false);
+            overlay.set_visible(false);
         }
 
-        if let Some(win) = &self.window {
-            set_native_overlay(win, false);
-            win.set_decorations(true);
-            win.set_window_level(WindowLevel::Normal);
-            win.set_title("FlowScale");
-            let _ = win.request_inner_size(LogicalSize::new(
-                PANEL_WINDOW_WIDTH,
-                PANEL_WINDOW_HEIGHT,
-            ));
-            win.set_outer_position(LogicalPosition::new(center_x, center_y));
-            overlay::set_hud_visible(win, false);
+        if let Some(panel) = self.panel_window.clone() {
             let _ = overlay::sync_control_panel(
-                win,
+                &panel,
                 true,
                 &self.settings,
                 self.use_neural,
                 None,
                 false,
             );
-            overlay::show_window_front(win);
+            panel.set_visible(true);
+            overlay::show_window_front(&panel);
+            panel.request_redraw();
         }
 
         println!("Capture stopped: GPU resources released, returned to Control Panel.");
@@ -431,38 +432,63 @@ impl FlowScaleApp {
 
 impl ApplicationHandler for FlowScaleApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if self.panel_window.is_some() {
             return;
         }
 
-        let attrs = Window::default_attributes()
+        let panel_attrs = Window::default_attributes()
             .with_title("FlowScale")
             .with_inner_size(LogicalSize::new(PANEL_WINDOW_WIDTH, PANEL_WINDOW_HEIGHT))
             .with_decorations(true);
-        let window = event_loop
-            .create_window(attrs)
-            .expect("Failed to create window");
+        let panel_window = Arc::new(
+            event_loop
+                .create_window(panel_attrs)
+                .expect("Failed to create Control Panel window"),
+        );
+
+        let overlay_attrs = Window::default_attributes()
+            .with_title("FlowScale Overlay")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_visible(false);
+        let overlay_window = Arc::new(
+            event_loop
+                .create_window(overlay_attrs)
+                .expect("Failed to create overlay window"),
+        );
+        configure_overlay_window(&overlay_window);
 
         let device = MTLCreateSystemDefaultDevice().expect("No Metal device");
         let queue = device.newCommandQueue().expect("No Metal command queue");
-        let presenter =
-            Presenter::new(&window, &device, queue.clone()).expect("Failed to init Presenter");
+        let presenter = Presenter::new(&overlay_window, &device, queue.clone())
+            .expect("Failed to init Presenter");
 
         overlay::start_global_hotkeys();
-        window.request_redraw();
+        panel_window.request_redraw();
         println!(
             "FlowScale ready | Press F6 to capture the frontmost app, or use the Control Panel. Hotkeys: [F6: Scale/Stop, F7: Mode, F8: Engine, F9: Quality, F10: Split, C: 30fps cap, Ctrl+Q: Quit]"
         );
 
-        self.window = Some(window);
+        self.panel_window = Some(panel_window);
+        self.overlay_window = Some(overlay_window);
         self.device = Some(device);
         self.queue = Some(queue);
         self.presenter = Some(presenter);
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                let is_panel = self
+                    .panel_window
+                    .as_ref()
+                    .map(|w| w.id() == id)
+                    .unwrap_or(true);
+                if is_panel {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 match event.logical_key {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
@@ -486,11 +512,23 @@ impl ApplicationHandler for FlowScaleApp {
                 }
             }
             WindowEvent::Resized(size) => {
-                if let (Some(presenter), Some(win)) = (&mut self.presenter, &self.window) {
-                    presenter.resize(size.width, size.height, win.scale_factor());
+                if let (Some(presenter), Some(overlay)) =
+                    (&mut self.presenter, &self.overlay_window)
+                {
+                    if id == overlay.id() {
+                        presenter.resize(size.width, size.height, overlay.scale_factor());
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
+                let is_driver = self
+                    .driver_window()
+                    .map(|w| w.id() == id)
+                    .unwrap_or(false);
+                if !is_driver {
+                    return;
+                }
+
                 for hk in overlay::drain_global_hotkeys() {
                     match hk {
                         overlay::GlobalHotkey::ToggleOverlay => self.toggle_capture_from_f6(),
@@ -517,9 +555,9 @@ impl ApplicationHandler for FlowScaleApp {
                 }
 
                 // Poll native Control Panel controls while idle / counting down.
-                let panel_action = if let Some(win) = &self.window {
+                let panel_action = if let Some(panel) = &self.panel_window {
                     overlay::sync_control_panel(
-                        win,
+                        panel,
                         self.capture.is_none(),
                         &self.settings,
                         self.use_neural,
@@ -534,7 +572,7 @@ impl ApplicationHandler for FlowScaleApp {
                 }
 
                 if self.capture.is_none() || self.framegen.is_none() {
-                    if let Some(win) = &self.window {
+                    if let Some(win) = self.driver_window() {
                         win.request_redraw();
                     }
                     return;
@@ -544,38 +582,71 @@ impl ApplicationHandler for FlowScaleApp {
                 // when the captured app is frontmost, and keep bounds synced.
                 if self.last_bounds_sync.elapsed() >= FOCUS_CHECK_INTERVAL {
                     let bounds = self.overlay_bounds();
-                    if let Some(win) = &self.window {
+                    if let Some(win) = &self.overlay_window {
                         overlay::sync_overlay_with_target(
                             win,
                             self.target_window_id,
                             self.target_pid,
                             bounds,
+                            self.settings.fullscreen_scale,
                         );
                     }
                     self.last_bounds_sync = Instant::now();
                 }
 
                 let (Some(capture), Some(fg), Some(presenter)) =
-                    (&self.capture, &mut self.framegen, &self.presenter)
+                    (&self.capture, &mut self.framegen, &mut self.presenter)
                 else {
                     return;
                 };
 
-                if let Some(frame) = capture.take_latest() {
-                    let accept =
-                        !self.cap_30fps || (frame.timestamp - self.last_capture_time >= 0.025);
-                    if accept {
-                        self.last_capture_time = frame.timestamp;
-                        fg.on_new_real_frame(&frame.texture);
-                        self.pacer.on_source_frame(frame.timestamp);
-                        self.stats.record_capture();
+                // Report the actual SCStream delivery rate for the input FPS:
+                // counting popped frames would under-report whenever the ring
+                // buffers a source frame for a moment.
+                self.stats
+                    .sync_source_frames(capture.delivered_frames());
+
+                let use_lanczos = matches!(self.settings.upscale_mode, UpscaleMode::Lanczos3);
+                let split_x = if self.split_screen { 0.5 } else { 0.0 };
+
+                // Once two source frames are queued, a newer frame C has arrived
+                // while `[A, B]` is still finishing. Waiting for the interpolation
+                // clock here would let SCStream overflow and drop ~40% of frames,
+                // so flush `[A, B]`'s pending generated slot immediately instead of
+                // stalling. With <2 queued we still finish the segment in order.
+                let backlogged = capture.queue_len() >= 2;
+                if backlogged {
+                    if let Some(decision) = self.pacer.force_pending_generated() {
+                        let gen_start = Instant::now();
+                        let tex = fg.generate(decision.t);
+                        let gen_duration = gen_start.elapsed();
+                        presenter.present(tex, tex, split_x, true, use_lanczos);
+                        self.stats.record_generated(gen_duration);
                     }
                 }
 
-                let use_lanczos = matches!(self.settings.upscale_mode, UpscaleMode::Lanczos3);
+                let pending_generated = self.pacer.has_pending_generated();
+                if backlogged || !pending_generated {
+                    // Pop the next captured frame right after presenting any forced
+                    // generated frame, so the ring drains and never evicts source frames.
+                    while let Some(frame) = capture.pop_next_frame() {
+                        let accept = !self.cap_30fps
+                            || (frame.timestamp - self.last_capture_time >= 0.025);
+                        if !accept {
+                            continue;
+                        }
+                        self.last_capture_time = frame.timestamp;
+                        fg.on_new_real_frame(&frame.texture);
+                        self.pacer.on_source_frame(frame.timestamp);
+                        break;
+                    }
+                }
+
                 let now = self.start_time.elapsed().as_secs_f64();
-                let split_x = if self.split_screen { 0.5 } else { 0.0 };
-                let decision = self.pacer.tick(now);
+                // When a next frame is already queued, never extrapolate past the
+                // current endpoint (t <= 1.0); this removes prediction jitter.
+                let next_queued = capture.queue_len() > 0;
+                let decision = self.pacer.tick_with_next_available(now, next_queued);
 
                 match decision.kind {
                     TickKind::Real => {
@@ -598,7 +669,11 @@ impl ApplicationHandler for FlowScaleApp {
                         self.stats.record_generated(gen_duration);
                     }
                     TickKind::Skip => {
-                        std::thread::sleep(Duration::from_millis(1));
+                        // Never sleep while captured frames are queued; drain them
+                        // immediately so capture backpressure cannot build up.
+                        if capture.queue_len() == 0 {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
                     }
                 }
 
@@ -608,14 +683,15 @@ impl ApplicationHandler for FlowScaleApp {
                     self.settings.fg_quality.name(),
                     self.cap_30fps,
                     self.split_screen,
+                    presenter.metalfx_active(),
                 ) {
-                    if let Some(win) = &self.window {
+                    if let Some(win) = &self.overlay_window {
                         win.set_title(&hud_str);
                         overlay::update_hud_text(win, &hud_str);
                     }
                 }
 
-                if let Some(win) = &self.window {
+                if let Some(win) = self.driver_window() {
                     win.request_redraw();
                 }
             }
@@ -624,7 +700,7 @@ impl ApplicationHandler for FlowScaleApp {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(win) = &self.window {
+        if let Some(win) = self.driver_window() {
             win.request_redraw();
         }
     }

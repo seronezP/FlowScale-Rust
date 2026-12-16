@@ -1,10 +1,17 @@
 use objc2::msg_send;
-use objc2::runtime::{AnyClass, AnyObject};
+use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-pub fn set_native_overlay(window: &Window, enabled: bool) {
+/// `NSScreenSaverWindowLevel` / `CGWindowLevelForKey(kCGScreenSaverWindowLevelKey)`.
+/// This is intentionally far above `NSStatusWindowLevel` (25), so borderless
+/// fullscreen games (Minecraft/LWJGL/SDL) cannot cover the overlay.
+const OVERLAY_WINDOW_LEVEL: isize = 1000;
+
+/// Configures the dedicated borderless overlay window once at creation.
+/// Never touches the Control Panel window, which owns all `NSPopUpButton`s.
+pub fn configure_overlay_window(window: &Window) {
     let Ok(handle) = window.window_handle() else {
         return;
     };
@@ -17,25 +24,22 @@ pub fn set_native_overlay(window: &Window, enabled: bool) {
         if ns_window.is_null() {
             return;
         }
-        if enabled {
-            // Use CGShieldingWindowLevel (1000) so fullscreen OpenGL/Metal games
-            // cannot cover the overlay when the left mouse button is clicked.
-            let _: () = msg_send![ns_window, setLevel: 1000isize];
-            // Never let macOS auto-hide the overlay when another app becomes key.
-            let _: () = msg_send![ns_window, setHidesOnDeactivate: false];
-            // CanJoinAllSpaces | Stationary | FullScreenAuxiliary
-            let behavior: usize = (1usize << 0) | (1usize << 4) | (1usize << 8);
-            let _: () = msg_send![ns_window, setCollectionBehavior: behavior];
-            let _: () = msg_send![ns_window, setIgnoresMouseEvents: true];
-            let _: () = msg_send![ns_window, setHasShadow: false];
-            let _: () = msg_send![ns_window, orderFrontRegardless];
-        } else {
-            let _: () = msg_send![ns_window, setHidesOnDeactivate: false];
-            let _: () = msg_send![ns_window, setIgnoresMouseEvents: false];
-            let _: () = msg_send![ns_window, setLevel: 0isize];
-            let _: () = msg_send![ns_window, setCollectionBehavior: 0usize];
-            let _: () = msg_send![ns_window, setHasShadow: true];
+        // Screen-saver level so fullscreen OpenGL/Metal games cannot cover it.
+        let _: () = msg_send![ns_window, setLevel: OVERLAY_WINDOW_LEVEL];
+        let _: () = msg_send![ns_window, setHidesOnDeactivate: Bool::NO];
+        let _: () = msg_send![ns_window, setOpaque: Bool::NO];
+        if let Some(color_cls) = AnyClass::get(c"NSColor") {
+            let clear: *mut AnyObject = msg_send![color_cls, clearColor];
+            if !clear.is_null() {
+                let _: () = msg_send![ns_window, setBackgroundColor: clear];
+            }
         }
+        // CanJoinAllSpaces (1 << 0) | Stationary (1 << 4) | FullScreenAuxiliary (1 << 8):
+        // stay on every Space and remain visible above borderless fullscreen Spaces.
+        let behavior: usize = (1usize << 0) | (1usize << 4) | (1usize << 8);
+        let _: () = msg_send![ns_window, setCollectionBehavior: behavior];
+        let _: () = msg_send![ns_window, setIgnoresMouseEvents: Bool::YES];
+        let _: () = msg_send![ns_window, setHasShadow: Bool::NO];
     }
 }
 
@@ -55,23 +59,46 @@ pub fn snap_to_sc_rect(window: &Window, sc_x: f64, sc_y: f64, sc_w: f64, sc_h: f
         let screen_cls = AnyClass::get(c"NSScreen").unwrap();
         let screens: *mut AnyObject = msg_send![screen_cls, screens];
         let count: usize = msg_send![screens, count];
-        let primary_height = if count > 0 {
+        // `screens[0]` is always the primary screen: its AppKit frame origin is
+        // (0, 0) and its height is the reference for the top-left -> bottom-left
+        // Y flip. Using `mainScreen` here would break on multi-monitor setups
+        // where the key window lives on a secondary display.
+        let primary_frame = if count > 0 {
             let first: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
             let frame: NSRect = msg_send![first, frame];
-            frame.size.height
+            Some(frame)
         } else {
-            900.0
+            None
         };
+        let primary_height = primary_frame.map(|f| f.size.height).unwrap_or(900.0);
         let cocoa_y = primary_height - (sc_y + sc_h);
         let target_rect = NSRect::new(
             NSPoint::new(sc_x, cocoa_y),
             NSSize::new(sc_w.max(1.0), sc_h.max(1.0)),
         );
-        let _: () = msg_send![ns_window, setFrame: target_rect, display: false];
+        // Full-screen overlay: snap exactly onto the primary screen frame
+        // (origin 0,0, full width/height) so there is no residual horizontal X
+        // offset or right-edge strip caused by float drift in the Y-flip math.
+        let target_rect = match primary_frame {
+            Some(pf)
+                if sc_x.abs() < 0.5
+                    && sc_y.abs() < 0.5
+                    && (sc_w - pf.size.width).abs() < 0.5
+                    && (sc_h - pf.size.height).abs() < 0.5 =>
+            {
+                pf
+            }
+            _ => target_rect,
+        };
+        let _: () = msg_send![ns_window, setFrame: target_rect, display: Bool::NO];
         let content: *mut AnyObject = msg_send![ns_window, contentView];
         if !content.is_null() {
-            let bounds: NSRect = msg_send![ns_window, bounds];
-            let _: () = msg_send![content, setFrame: bounds];
+            // `NSWindow` has no `-bounds` selector (only `NSView` does); asking the
+            // window for one raises `unrecognized selector`. Size the content view
+            // from the target rect we just applied instead.
+            let content_bounds =
+                NSRect::new(NSPoint::new(0.0, 0.0), target_rect.size);
+            let _: () = msg_send![content, setFrame: content_bounds];
         }
     }
 }
@@ -88,52 +115,96 @@ pub fn update_hud_text(window: &Window, text: &str) {
 
     unsafe {
         let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
-        let view_bounds: NSRect = msg_send![ns_view, bounds];
+        if ns_view.is_null() {
+            return;
+        }
+        let ns_window: *mut AnyObject = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return;
+        }
+        // Never touch `subviews` / `addSubview:` on a null content view.
+        let content: *mut AnyObject = msg_send![ns_window, contentView];
+        if content.is_null() {
+            return;
+        }
+
+        let view_bounds: NSRect = msg_send![content, bounds];
         let hud_rect = NSRect::new(
             NSPoint::new(12.0, (view_bounds.size.height - 54.0).max(4.0)),
             NSSize::new(780.0, 44.0),
         );
 
         let ns_text = NSString::from_str(text);
-        let subviews: *mut AnyObject = msg_send![ns_view, subviews];
+        let subviews: *mut AnyObject = msg_send![content, subviews];
+        if subviews.is_null() {
+            return;
+        }
         let count: usize = msg_send![subviews, count];
 
         for i in 0..count {
             let subview: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+            if subview.is_null() {
+                continue;
+            }
             let tag: isize = msg_send![subview, tag];
             if tag == HUD_LABEL_TAG {
                 let _: () = msg_send![subview, setFrame: hud_rect];
                 let _: () = msg_send![subview, setStringValue: &*ns_text];
-                let _: () = msg_send![subview, setHidden: false];
+                let _: () = msg_send![subview, setHidden: Bool::NO];
                 return;
             }
         }
 
-        let tf_cls = AnyClass::get(c"NSTextField").unwrap();
+        let Some(tf_cls) = AnyClass::get(c"NSTextField") else {
+            return;
+        };
         let alloc: *mut AnyObject = msg_send![tf_cls, alloc];
+        if alloc.is_null() {
+            return;
+        }
         let label: *mut AnyObject = msg_send![alloc, initWithFrame: hud_rect];
+        if label.is_null() {
+            return;
+        }
 
         let _: () = msg_send![label, setTag: HUD_LABEL_TAG];
-        let _: () = msg_send![label, setBezeled: false];
-        let _: () = msg_send![label, setDrawsBackground: true];
-        let _: () = msg_send![label, setEditable: false];
-        let _: () = msg_send![label, setSelectable: false];
+        let _: () = msg_send![label, setBezeled: Bool::NO];
+        let _: () = msg_send![label, setDrawsBackground: Bool::YES];
+        let _: () = msg_send![label, setEditable: Bool::NO];
+        let _: () = msg_send![label, setSelectable: Bool::NO];
         let cell: *mut AnyObject = msg_send![label, cell];
-        let _: () = msg_send![cell, setWraps: true];
+        if !cell.is_null() {
+            let _: () = msg_send![cell, setWraps: Bool::YES];
+        }
 
-        let color_cls = AnyClass::get(c"NSColor").unwrap();
-        let bg: *mut AnyObject = msg_send![color_cls, colorWithRed: 0.05f64, green: 0.05f64, blue: 0.08f64, alpha: 0.72f64];
-        let fg: *mut AnyObject = msg_send![color_cls, whiteColor];
-        let _: () = msg_send![label, setBackgroundColor: bg];
-        let _: () = msg_send![label, setTextColor: fg];
+        if let Some(color_cls) = AnyClass::get(c"NSColor") {
+            let bg: *mut AnyObject = msg_send![
+                color_cls,
+                colorWithCalibratedRed: 0.05f64,
+                green: 0.05f64,
+                blue: 0.08f64,
+                alpha: 0.72f64
+            ];
+            if !bg.is_null() {
+                let _: () = msg_send![label, setBackgroundColor: bg];
+            }
+            let fg: *mut AnyObject = msg_send![color_cls, whiteColor];
+            if !fg.is_null() {
+                let _: () = msg_send![label, setTextColor: fg];
+            }
+        }
 
-        let font_cls = AnyClass::get(c"NSFont").unwrap();
-        let font: *mut AnyObject =
-            msg_send![font_cls, monospacedSystemFontOfSize: 12.0f64, weight: 0.4f64];
-        let _: () = msg_send![label, setFont: font];
+        if let Some(font_cls) = AnyClass::get(c"NSFont") {
+            // `monospacedSystemFontOfSize:weight:` takes two CGFloat (f64) arguments.
+            let font: *mut AnyObject =
+                msg_send![font_cls, monospacedSystemFontOfSize: 12.0f64, weight: 0.4f64];
+            if !font.is_null() {
+                let _: () = msg_send![label, setFont: font];
+            }
+        }
         let _: () = msg_send![label, setStringValue: &*ns_text];
 
-        let _: () = msg_send![ns_view, addSubview: label];
+        let _: () = msg_send![content, addSubview: label];
     }
 }
 
@@ -147,13 +218,31 @@ pub fn set_hud_visible(window: &Window, visible: bool) {
     };
     unsafe {
         let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
-        let subviews: *mut AnyObject = msg_send![ns_view, subviews];
+        if ns_view.is_null() {
+            return;
+        }
+        let ns_window: *mut AnyObject = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return;
+        }
+        let content: *mut AnyObject = msg_send![ns_window, contentView];
+        if content.is_null() {
+            return;
+        }
+        let subviews: *mut AnyObject = msg_send![content, subviews];
+        if subviews.is_null() {
+            return;
+        }
         let count: usize = msg_send![subviews, count];
         for i in 0..count {
             let subview: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+            if subview.is_null() {
+                continue;
+            }
             let tag: isize = msg_send![subview, tag];
             if tag == HUD_LABEL_TAG {
-                let _: () = msg_send![subview, setHidden: !visible];
+                let hidden = if visible { Bool::NO } else { Bool::YES };
+                let _: () = msg_send![subview, setHidden: hidden];
             }
         }
     }
@@ -177,7 +266,7 @@ pub fn show_window_front(window: &Window) {
         if let Some(ns_app_cls) = AnyClass::get(c"NSApplication") {
             let ns_app: *mut AnyObject = msg_send![ns_app_cls, sharedApplication];
             if !ns_app.is_null() {
-                let _: () = msg_send![ns_app, activateIgnoringOtherApps: true];
+                let _: () = msg_send![ns_app, activateIgnoringOtherApps: Bool::YES];
             }
         }
         let _: () = msg_send![ns_window, orderFrontRegardless];
@@ -198,6 +287,7 @@ pub fn sync_overlay_with_target(
     _window_id: u32,
     target_pid: i32,
     fallback: (f64, f64, f64, f64),
+    fullscreen_scale: bool,
 ) {
     let Ok(handle) = window.window_handle() else {
         return;
@@ -215,50 +305,108 @@ pub fn sync_overlay_with_target(
 
         let front_pid = frontmost_pid();
         let self_pid = std::process::id() as i32;
-        let visible: bool = msg_send![ns_window, isVisible];
         if front_pid == target_pid {
-            if !visible {
-                let _: () = msg_send![ns_window, orderFrontRegardless];
+            let _: () = msg_send![ns_window, orderFrontRegardless];
+            if fullscreen_scale {
+                // When fullscreen scaling is active, pin the overlay to the
+                // full primary screen frame so it covers 100% of the display
+                // and eliminates the black vertical bar on the right edge.
+                // The fallback bounds (target window size) must NOT be used here
+                // because the captured window aspect (1.681) differs from the
+                // display aspect (1.600), leaving margins if we use them.
+                let (sx, sy, sw, sh) = fallback;
+                let (px, py, pw, ph) = primary_screen_bounds();
+                // Only apply if the fallback roughly matches screen size;
+                // otherwise explicitly force the screen frame.
+                if sw.abs() < 0.5
+                    && sh.abs() < 0.5
+                    && (pw - sw).abs() < 1.0
+                    && (ph - sh).abs() < 1.0
+                {
+                    // Fallback already ~matches screen; snap to it.
+                    let _: ()
+                        = msg_send![ns_window, setFrame: NSRect::new(
+                            NSPoint::new(sx, py - sh),
+                            NSSize::new(sw.max(1.0), sh.max(1.0)),
+                        ), display: Bool::NO];
+                } else {
+                    // Force full-screen frame to eliminate right-edge bar.
+                    let _: ()
+                        = msg_send![ns_window, setFrame: NSRect::new(
+                            NSPoint::new(0.0, 0.0),
+                            NSSize::new(pw, ph),
+                        ), display: Bool::NO];
+                }
+            } else {
+                let (x, y, w, h) = fallback;
+                snap_to_sc_rect(window, x, y, w, h);
             }
-            let (x, y, w, h) = fallback;
-            snap_to_sc_rect(window, x, y, w, h);
+            // When the fallback bounds cover the full primary screen (fullscreen
+            // scaling mode), explicitly pin the NSWindow frame to
+            // `NSScreen::frame()` (not `visibleFrame()`, which excludes the menu
+            // bar / notch area). This guarantees zero side margins and no black
+            // bar on the right edge of the overlay.
+            let screen_cls = AnyClass::get(c"NSScreen");
+            if let Some(cls) = screen_cls {
+                let screens: *mut AnyObject = msg_send![cls, screens];
+                let count: usize = msg_send![screens, count];
+                if count > 0 {
+                    let first: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
+                    let screen_frame: NSRect = msg_send![first, frame];
+                    let (fx, fy, fw, fh) = fallback;
+                    if fx.abs() < 0.5
+                        && fy.abs() < 0.5
+                        && (fw - screen_frame.size.width).abs() < 1.0
+                        && (fh - screen_frame.size.height).abs() < 1.0
+                    {
+                        let _: () =
+                            msg_send![ns_window, setFrame: screen_frame, display: Bool::NO];
+                    }
+                }
+            }
         } else if front_pid != self_pid {
-            if visible {
-                let _: () = msg_send![ns_window, orderOut: std::ptr::null_mut::<AnyObject>()];
-            }
+            let _: () = msg_send![ns_window, orderOut: std::ptr::null_mut::<AnyObject>()];
         }
     }
 }
 
 /// Bounds of the primary display in ScreenCaptureKit coordinates (top-left origin).
 ///
-/// For the primary screen the AppKit frame origin is already `(0, 0)` and its
-/// height equals the reference height, so no Y flip is required.
+/// The primary screen is always `NSScreen::screens[0]`: its AppKit frame origin
+/// is `(0, 0)` and its height is the reference height, so no Y flip is required.
+/// Using `mainScreen` here would return the wrong geometry when the key window
+/// sits on a secondary display, shifting the overlay and leaving a right-edge gap.
 pub fn primary_screen_bounds() -> (f64, f64, f64, f64) {
     unsafe {
         let Some(screen_cls) = AnyClass::get(c"NSScreen") else {
             return (0.0, 0.0, 1920.0, 1080.0);
         };
-        let main: *mut AnyObject = msg_send![screen_cls, mainScreen];
-        let screen = if main.is_null() {
-            let screens: *mut AnyObject = msg_send![screen_cls, screens];
-            if screens.is_null() {
-                return (0.0, 0.0, 1920.0, 1080.0);
-            }
+        let screens: *mut AnyObject = msg_send![screen_cls, screens];
+        let mut screen: *mut AnyObject = std::ptr::null_mut();
+        if !screens.is_null() {
             let count: usize = msg_send![screens, count];
-            if count == 0 {
-                return (0.0, 0.0, 1920.0, 1080.0);
+            if count > 0 {
+                screen = msg_send![screens, objectAtIndex: 0usize];
             }
-            let first: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
-            first
-        } else {
-            main
-        };
+        }
+        if screen.is_null() {
+            screen = msg_send![screen_cls, mainScreen];
+        }
         if screen.is_null() {
             return (0.0, 0.0, 1920.0, 1080.0);
         }
         let frame: NSRect = msg_send![screen, frame];
-        (0.0, 0.0, frame.size.width, frame.size.height)
+        let w = if frame.size.width.is_finite() && frame.size.width > 0.0 {
+            frame.size.width
+        } else {
+            1920.0
+        };
+        let h = if frame.size.height.is_finite() && frame.size.height > 0.0 {
+            frame.size.height
+        } else {
+            1080.0
+        };
+        (0.0, 0.0, w, h)
     }
 }
 

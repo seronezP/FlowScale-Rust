@@ -41,6 +41,13 @@ objc2-metal = { version = "0.3", features = [
     "objc2-io-surface",
 ] }
 
+# MetalFX (аппаратный пространственный апскейлер MTLFXSpatialScaler).
+# Крейт сам линкует `-framework MetalFX` (см. generated/mod.rs).
+objc2-metal-fx = { version = "0.3", default-features = false, features = [
+    "std",
+    "MTLFXSpatialScaler",
+] }
+
 # QuartzCore (CAMetalLayer для вывода на экран с низкой задержкой)
 objc2-quartz-core = { version = "0.3", features = [
     "CALayer",

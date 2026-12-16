@@ -1,7 +1,7 @@
 /// FSNW weights container for Metal shader inference.
-use std::path::Path;
 use std::fs::File;
 use std::io::Read;
+use std::path::PathBuf;
 
 #[derive(Clone, Default)]
 pub struct FsnwWeights {
@@ -9,7 +9,8 @@ pub struct FsnwWeights {
     pub base_ch: u32,
     pub b2_mid_ch: u32,
     pub raw_bytes: Vec<u8>,
-    pub path: &'static str,
+    /// Resolved on-disk location of the weights, kept for logging/diagnostics.
+    pub path: String,
 }
 
 /// Compute the number of vec4 blocks needed for a block.
@@ -52,19 +53,77 @@ pub fn skip_block(cin: u32, cmid: u32, cout: u32, off: &mut u32) {
     *off += block_vec4s(cin, cmid, cout);
 }
 
-/// Load FSNW weights from disk, searching multiple candidate paths.
-pub fn load_fsnw_weights() -> Result<FsnwWeights, String> {
-    let candidates = [
+const WEIGHTS_FILE_NAME: &str = "neural_hlsl_weights.bin";
+
+fn push_unique(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !paths.contains(&candidate) {
+        paths.push(candidate);
+    }
+}
+
+/// Candidate locations for `neural_hlsl_weights.bin`, in resolution order.
+///
+/// The CWD-relative paths are tried first (running via `cargo run`), then
+/// locations relative to the executable so a binary launched straight from
+/// `target/release/`, `target/debug/`, or a macOS `.app` bundle still finds the
+/// weights instead of silently falling back to the classic engine.
+pub fn candidate_weight_paths() -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    for rel in [
         "models/neural_hlsl_weights.bin",
         "neural_hlsl_weights.bin",
         "reference_neural/src/neural/models/neural_hlsl_weights.bin",
-    ];
+    ] {
+        push_unique(&mut paths, PathBuf::from(rel));
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            // Next to the binary (`<exe_dir>/models/...`, `<exe_dir>/...`).
+            push_unique(&mut paths, exe_dir.join("models").join(WEIGHTS_FILE_NAME));
+            push_unique(&mut paths, exe_dir.join(WEIGHTS_FILE_NAME));
+            // macOS `.app` bundle: `Contents/MacOS/bin` -> `Contents/Resources/models`.
+            push_unique(
+                &mut paths,
+                exe_dir
+                    .join("..")
+                    .join("Resources")
+                    .join("models")
+                    .join(WEIGHTS_FILE_NAME),
+            );
+            // Cargo layout: `target/release/` or `target/debug/` -> repo root.
+            push_unique(
+                &mut paths,
+                exe_dir
+                    .join("..")
+                    .join("..")
+                    .join("models")
+                    .join(WEIGHTS_FILE_NAME),
+            );
+        }
+    }
+
+    paths
+}
+
+/// Load FSNW weights from disk, searching multiple candidate paths.
+pub fn load_fsnw_weights() -> Result<FsnwWeights, String> {
+    let candidates = candidate_weight_paths();
     let found = candidates
         .iter()
-        .find(|p| Path::new(p).exists())
-        .ok_or_else(|| "neural_hlsl_weights.bin not found".to_string())?;
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            let searched = candidates
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{} not found (searched: {})", WEIGHTS_FILE_NAME, searched)
+        })?;
 
-    let mut file = File::open(found).map_err(|e| format!("Failed to open {}: {}", found, e))?;
+    let mut file =
+        File::open(found).map_err(|e| format!("Failed to open {}: {}", found.display(), e))?;
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic)
         .map_err(|e| format!("Failed to read FSNW magic: {}", e))?;
@@ -113,6 +172,6 @@ pub fn load_fsnw_weights() -> Result<FsnwWeights, String> {
         base_ch,
         b2_mid_ch,
         raw_bytes: raw_weights,
-        path: found,
+        path: found.display().to_string(),
     })
 }

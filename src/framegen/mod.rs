@@ -39,7 +39,18 @@ impl FrameGen {
             artifact_sup,
         )?;
 
-        let mut neural = NeuralFlowGen::try_load(&device, queue, src_w, src_h, 0.75).ok();
+        // Never fall back silently: log why the neural engine is unavailable
+        // (missing weights file, invalid FSNW header, Metal PSO failure, ...).
+        let mut neural = match NeuralFlowGen::try_load(&device, queue, src_w, src_h, 0.75) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                eprintln!(
+                    "NEURAL engine unavailable ({}); falling back to CLASSIC optical flow.",
+                    e
+                );
+                None
+            }
+        };
         if let Some(n) = &mut neural {
             n.performance_mode = quality == FgQuality::Performance;
         }

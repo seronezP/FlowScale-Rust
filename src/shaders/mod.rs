@@ -40,7 +40,8 @@ pub const LANCZOS3_KERNEL: &str = "lanczos3_upscale";
 pub const RGBA_TO_Y_KERNEL: &str = "rgba_to_y";
 pub const DOWNSAMPLE2X_KERNEL: &str = "downsample2x";
 pub const FLOW_COARSE_KERNEL: &str = "flow_coarse";
-pub const FLOW_REFINE_KERNEL: &str = "flow_refine"; // flow_refine contains 2 kernels: flow_refine_0 and flow_refine_1
+pub const FLOW_REFINE_KERNEL: &str = "flow_refine"; // flow_refine.metal also contains `flow_smooth`
+pub const FLOW_SMOOTH_KERNEL: &str = "flow_smooth";
 pub const WARP_BLEND_KERNEL: &str = "warp_blend";
 
 /// MSL types (common definitions)
@@ -102,6 +103,8 @@ mod tests {
             .expect("Failed to compile flow_coarse");
         let flow_refine_func = compile_kernel(&device, FLOW_REFINE_SHADER, FLOW_REFINE_KERNEL)
             .expect("Failed to compile flow_refine");
+        let flow_smooth_func = compile_kernel(&device, FLOW_REFINE_SHADER, FLOW_SMOOTH_KERNEL)
+            .expect("Failed to compile flow_smooth");
         let warp_blend_func = compile_kernel(&device, WARP_BLEND_SHADER, WARP_BLEND_KERNEL)
             .expect("Failed to compile warp_blend");
         let _lanczos3_func = compile_kernel(&device, LANCZOS3_SHADER, LANCZOS3_KERNEL)
@@ -138,6 +141,7 @@ mod tests {
         println!("  - downsample2x: {}", downsample2x_func.name());
         println!("  - flow_coarse: {}", flow_coarse_func.name());
         println!("  - flow_refine: {}", flow_refine_func.name());
+        println!("  - flow_smooth: {}", flow_smooth_func.name());
         println!("  - warp_blend: {}", warp_blend_func.name());
     }
 }

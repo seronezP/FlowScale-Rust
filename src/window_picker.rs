@@ -25,6 +25,11 @@ const MIN_WIDTH: u32 = 300;
 const MIN_HEIGHT: u32 = 200;
 
 /// Returns `true` when the window is a plausible capture target.
+///
+/// Deliberately does NOT reject empty titles or display-sized bounds: borderless
+/// fullscreen games (Minecraft/LWJGL/SDL) commonly expose an empty title or
+/// cover the whole display, and must remain selectable when they belong to the
+/// frontmost application.
 fn is_suitable(info: &WindowInfo) -> bool {
     !EXCLUDED_APPS.contains(&info.app_name.as_str())
         && info.width >= MIN_WIDTH

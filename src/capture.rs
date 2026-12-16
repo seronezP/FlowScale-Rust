@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -60,6 +62,10 @@ pub struct CapturedFrame {
     pub timestamp: f64,
 }
 
+/// Bounded capture queue depth. Three frames keeps latency strictly bounded to
+/// 1-2 source frames while leaving enough backlog to absorb uneven frametimes.
+const CAPTURE_QUEUE_CAPACITY: usize = 3;
+
 #[derive(Debug, Clone)]
 pub struct WindowInfo {
     pub window_id: u32,
@@ -74,7 +80,11 @@ pub struct WindowInfo {
 
 struct DelegateIvars {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
-    latest: Arc<Mutex<Option<CapturedFrame>>>,
+    frames: Arc<Mutex<VecDeque<CapturedFrame>>>,
+    /// Monotonic count of unique frames accepted from `SCStream`. Counted before
+    /// the bounded ring can drop a stale frame, so the HUD reports the true source
+    /// FPS rather than the rate at which the render loop happened to pop frames.
+    delivered: Arc<AtomicU64>,
     start_time: Instant,
 }
 
@@ -143,8 +153,14 @@ define_class!(
             };
 
             let ts = self.ivars().start_time.elapsed().as_secs_f64();
-            if let Ok(mut guard) = self.ivars().latest.lock() {
-                *guard = Some(CapturedFrame {
+            self.ivars().delivered.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut guard) = self.ivars().frames.lock() {
+                // Drop the oldest frame when the ring is full so a slow consumer can
+                // never accumulate more than CAPTURE_QUEUE_CAPACITY frames of latency.
+                if guard.len() >= CAPTURE_QUEUE_CAPACITY {
+                    guard.pop_front();
+                }
+                guard.push_back(CapturedFrame {
                     texture: tex,
                     timestamp: ts,
                 });
@@ -156,11 +172,13 @@ define_class!(
 impl CaptureDelegate {
     fn new(
         device: Retained<ProtocolObject<dyn MTLDevice>>,
-        latest: Arc<Mutex<Option<CapturedFrame>>>,
+        frames: Arc<Mutex<VecDeque<CapturedFrame>>>,
+        delivered: Arc<AtomicU64>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(DelegateIvars {
             device,
-            latest,
+            frames,
+            delivered,
             start_time: Instant::now(),
         });
         unsafe { msg_send![super(this), init] }
@@ -171,7 +189,8 @@ pub struct ScreenCapture {
     stream: Retained<SCStream>,
     target_window: Retained<SCWindow>,
     _delegate: Retained<CaptureDelegate>,
-    latest: Arc<Mutex<Option<CapturedFrame>>>,
+    frames: Arc<Mutex<VecDeque<CapturedFrame>>>,
+    delivered: Arc<AtomicU64>,
     window_id: u32,
     owner_pid: i32,
 }
@@ -223,6 +242,9 @@ impl ScreenCapture {
                 .map(|app| unsafe { app.applicationName() }.to_string())
                 .unwrap_or_default();
 
+            // Do NOT filter on an empty `title`: borderless fullscreen games
+            // (Minecraft/LWJGL/SDL) often expose no title, and their window has
+            // the same bounds as the display. Only drop known system/UI apps.
             if matches!(
                 app_name.as_str(),
                 "Dock"
@@ -232,9 +254,7 @@ impl ScreenCapture {
                     | "Notification Center"
                     | "Обои"
                     | "Wallpaper"
-                    | ""
-            ) || title.is_empty()
-            {
+            ) {
                 continue;
             }
 
@@ -267,7 +287,7 @@ impl ScreenCapture {
         // GPU memory bandwidth substantially so fullscreen mode holds a locked 30 -> 60 FPS.
         let mut capture_w = pixel_width;
         let mut capture_h = pixel_height;
-        if capture_w > 2200 && capture_w > 0 {
+        if capture_w > 2200 {
             let scale = 2200.0 / capture_w as f64;
             capture_w = 2200;
             capture_h = ((capture_h as f64 * scale).round() as u32).max(2);
@@ -294,8 +314,10 @@ impl ScreenCapture {
             config.setMinimumFrameInterval(interval);
         }
 
-        let latest = Arc::new(Mutex::new(None));
-        let delegate = CaptureDelegate::new(device, latest.clone());
+        #[allow(clippy::arc_with_non_send_sync)]
+        let frames = Arc::new(Mutex::new(VecDeque::with_capacity(CAPTURE_QUEUE_CAPACITY)));
+        let delivered = Arc::new(AtomicU64::new(0));
+        let delegate = CaptureDelegate::new(device, frames.clone(), delivered.clone());
 
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(
@@ -345,14 +367,29 @@ impl ScreenCapture {
             stream,
             target_window: window,
             _delegate: delegate,
-            latest,
+            frames,
+            delivered,
             window_id,
             owner_pid,
         })
     }
 
-    pub fn take_latest(&self) -> Option<CapturedFrame> {
-        self.latest.lock().ok().and_then(|mut g| g.take())
+    /// Pops the oldest captured frame (FIFO). Together with the bounded 3-frame
+    /// ring this lets `main` pace segment completion without dropping pending frames.
+    pub fn pop_next_frame(&self) -> Option<CapturedFrame> {
+        self.frames.lock().ok().and_then(|mut q| q.pop_front())
+    }
+
+    /// Number of captured frames currently queued (0..=3).
+    pub fn queue_len(&self) -> usize {
+        self.frames.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    /// Total unique frames delivered by `SCStream` since capture started,
+    /// including frames the bounded ring had to evict. Used for the HUD input
+    /// FPS so backpressure never makes the reported source rate drop.
+    pub fn delivered_frames(&self) -> u64 {
+        self.delivered.load(Ordering::Relaxed)
     }
 
     pub fn window_id(&self) -> u32 {
