@@ -15,7 +15,7 @@ FlowScale captures macOS application windows with zero CPU memory copies (`IOSur
 - **Anti-Ringing Lanczos-3 Spatial Upscaler:** Optional 6x6 separable sinc upscaling kernel (`lanczos3.metal`) with local min/max clamping to eliminate ringing halos.
 - **Zero-Copy Window Capture:** Uses `ScreenCaptureKit` (`SCStream`) backed by hardware `IOSurface` textures bound directly into Metal (`newTextureWithDescriptor:iosurface:plane:`).
 - **Native Click-Through Overlay & Live HUD:** Runs as an `NSApplicationActivationPolicyAccessory` background overlay (hidden from Dock) that tracks target window bounds, auto-hides when switching apps, passes mouse/keyboard input through to the game, and renders a live Cocoa telemetry HUD.
-- **Standalone `.app` Bundle Packaging:** Includes `build_app.sh` to package a double-clickable `FlowScale.app` bundle for macOS.
+- **Standalone `.app` Bundle Packaging:** Includes `tools/build_app.sh` to package a double-clickable `FlowScale.app` bundle for macOS.
 
 ---
 
@@ -72,7 +72,7 @@ cargo run --release -- Firefox
 cargo run --release -- java --windowed
 
 # Package standalone FlowScale.app bundle (no terminal required)
-chmod +x build_app.sh && ./build_app.sh
+chmod +x tools/build_app.sh && ./tools/build_app.sh
 ```
 
 ---

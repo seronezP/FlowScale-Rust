@@ -13,7 +13,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-use crate::settings::{FgMode, FgQuality, Settings};
+use crate::app::settings::{FgMode, FgQuality, Settings};
 
 const PANEL_WIDTH: f64 = 420.0;
 const PANEL_HEIGHT: f64 = 340.0;

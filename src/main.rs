@@ -1,13 +1,10 @@
+pub mod app;
 pub mod capture;
 pub mod framegen;
 pub mod neural;
 pub mod overlay;
-pub mod pacer;
-pub mod presenter;
-pub mod settings;
+pub mod render;
 pub mod shaders;
-pub mod telemetry;
-pub mod window_picker;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,13 +20,14 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
+use crate::app::settings::{FgMode, FgQuality, Settings, UpscaleMode};
+use crate::app::telemetry::Telemetry;
+use crate::capture::window_picker;
 use crate::capture::{ScreenCapture, WindowInfo};
+use crate::framegen::pacer::{PacerMath, TickKind};
 use crate::framegen::FrameGen;
 use crate::overlay::{configure_overlay_window, snap_to_sc_rect, PanelAction};
-use crate::pacer::{PacerMath, TickKind};
-use crate::presenter::Presenter;
-use crate::settings::{FgMode, FgQuality, Settings, UpscaleMode};
-use crate::telemetry::Telemetry;
+use crate::render::Presenter;
 
 const PANEL_WINDOW_WIDTH: f64 = 420.0;
 const PANEL_WINDOW_HEIGHT: f64 = 340.0;

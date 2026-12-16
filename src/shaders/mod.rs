@@ -23,15 +23,15 @@ pub struct FgCb {
 const _: () = assert!(std::mem::size_of::<FgCb>() == 48);
 
 // Shaders (including runtime linking of types.metal)
-pub const RGBA_TO_Y_SHADER: &str = include_str!("rgba_to_y.metal");
-pub const DOWNSAMPLE2X_SHADER: &str = include_str!("downsample2x.metal");
-pub const FLOW_COARSE_SHADER: &str = include_str!("flow_coarse.metal");
-pub const FLOW_REFINE_SHADER: &str = include_str!("flow_refine.metal");
-pub const WARP_BLEND_SHADER: &str = include_str!("warp_blend.metal");
-pub const LANCZOS3_SHADER: &str = include_str!("lanczos3.metal");
-pub const NEURAL_FLOW_SHADER: &str = include_str!("neural_flow.metal");
+pub const RGBA_TO_Y_SHADER: &str = include_str!("classic/rgba_to_y.metal");
+pub const DOWNSAMPLE2X_SHADER: &str = include_str!("classic/downsample2x.metal");
+pub const FLOW_COARSE_SHADER: &str = include_str!("classic/flow_coarse.metal");
+pub const FLOW_REFINE_SHADER: &str = include_str!("classic/flow_refine.metal");
+pub const WARP_BLEND_SHADER: &str = include_str!("classic/warp_blend.metal");
+pub const LANCZOS3_SHADER: &str = include_str!("present/lanczos3.metal");
+pub const NEURAL_FLOW_SHADER: &str = include_str!("neural/neural_flow.metal");
 pub const NEURAL_FLOW_KERNEL: &str = "neural_flow";
-pub const NEURAL_WARP_SHADER: &str = include_str!("neural_warp.metal");
+pub const NEURAL_WARP_SHADER: &str = include_str!("neural/neural_warp.metal");
 pub const NEURAL_WARP_KERNEL: &str = "neural_warp";
 
 pub const LANCZOS3_KERNEL: &str = "lanczos3_upscale";
@@ -72,7 +72,7 @@ pub fn compile_kernel(
         .ok_or_else(|| format!("Kernel '{}' not found", kernel_name))
 }
 
-pub const PRESENT_SHADER: &str = include_str!("present.metal");
+pub const PRESENT_SHADER: &str = include_str!("present/present.metal");
 
 pub fn compile_library(
     device: &ProtocolObject<dyn MTLDevice>,

@@ -4,13 +4,14 @@
 //! optical flow otherwise) and delegates all Metal work to the selected engine.
 
 pub mod classic;
+pub mod pacer;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLCommandQueue, MTLDevice, MTLTexture};
 
 use crate::neural::NeuralFlowGen;
-use crate::settings::FgQuality;
+use crate::app::settings::FgQuality;
 
 use classic::ClassicFlowGen;
 

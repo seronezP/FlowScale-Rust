@@ -20,7 +20,7 @@ use objc2_metal::{
     MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 
-use crate::settings::FgQuality;
+use crate::app::settings::FgQuality;
 use crate::shaders::{
     compile_kernel, FgCb, DOWNSAMPLE2X_KERNEL, DOWNSAMPLE2X_SHADER, FLOW_COARSE_KERNEL,
     FLOW_COARSE_SHADER, FLOW_REFINE_KERNEL, FLOW_REFINE_SHADER, FLOW_SMOOTH_KERNEL,

@@ -11,40 +11,20 @@ use objc2_metal::{
     MTLComputePipelineState, MTLDevice, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
     MTLRenderPipelineState, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-    MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
-};
-use objc2_metal_fx::{
-    MTLFXSpatialScaler, MTLFXSpatialScalerBase, MTLFXSpatialScalerColorProcessingMode,
-    MTLFXSpatialScalerDescriptor,
+    MTLSamplerState, MTLSize, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLViewport,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
+use super::metalfx::{self, MetalFxScaler};
 use crate::shaders::{
     compile_kernel, compile_library, FgCb, LANCZOS3_KERNEL, LANCZOS3_SHADER, PRESENT_SHADER,
 };
 
 /// Lanczos-3 upscale compute threadgroup edge (16x16 threads).
 const LANCZOS_TG: usize = 16;
-
-/// Largest per-axis magnification `MTLFXSpatialScaler` accepts. Anything above
-/// this (e.g. a tiny window stretched across a Retina display) uses Lanczos-3.
-const METALFX_MAX_SCALE: f32 = 2.0;
-
-/// Cached MetalFX spatial scaler and its private intermediate target.
-struct MetalFxScaler {
-    scaler: Retained<ProtocolObject<dyn MTLFXSpatialScaler>>,
-    /// Private `BGRA8Unorm`/`RGBA16Float` texture written by MetalFX and sampled
-    /// by the final `present_fs` pass.
-    upscaled_tex: Retained<ProtocolObject<dyn MTLTexture>>,
-    input_width: u32,
-    input_height: u32,
-    output_width: u32,
-    output_height: u32,
-    color_format: MTLPixelFormat,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -102,71 +82,6 @@ fn make_upscaled_texture(
     };
     desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
     device.newTextureWithDescriptor(&desc)
-}
-
-/// Builds an `MTLFXSpatialScaler` for the given geometry/format, or `None` when
-/// the device does not support MetalFX Spatial, the magnification is above the
-/// 2x limit, or the descriptor fails to create a scaler.
-fn create_metalfx_scaler(
-    device: &ProtocolObject<dyn MTLDevice>,
-    input_width: u32,
-    input_height: u32,
-    output_width: u32,
-    output_height: u32,
-    color_format: MTLPixelFormat,
-) -> Option<MetalFxScaler> {
-    if !unsafe { MTLFXSpatialScalerDescriptor::supportsDevice(device) } {
-        return None;
-    }
-    if output_width as f32 > input_width as f32 * METALFX_MAX_SCALE
-        || output_height as f32 > input_height as f32 * METALFX_MAX_SCALE
-    {
-        return None;
-    }
-
-    let desc = unsafe { MTLFXSpatialScalerDescriptor::new() };
-    unsafe {
-        desc.setInputWidth(input_width as usize);
-        desc.setInputHeight(input_height as usize);
-        desc.setOutputWidth(output_width as usize);
-        desc.setOutputHeight(output_height as usize);
-        desc.setColorTextureFormat(color_format);
-        desc.setOutputTextureFormat(color_format);
-        // Perceptual (sRGB) processing gives the crispest result for game UI
-        // and high-contrast blocks.
-        desc.setColorProcessingMode(MTLFXSpatialScalerColorProcessingMode::Perceptual);
-    }
-
-    let scaler = unsafe { desc.newSpatialScalerWithDevice(device) }?;
-
-    // MetalFX requires a private output texture that includes every usage bit
-    // reported by the scaler; also request ShaderRead/ShaderWrite/RenderTarget
-    // so the present pass can sample it and future passes can reuse it.
-    let usage = unsafe { scaler.outputTextureUsage() }
-        | MTLTextureUsage::ShaderRead
-        | MTLTextureUsage::ShaderWrite
-        | MTLTextureUsage::RenderTarget;
-    let tex_desc = unsafe {
-        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            color_format,
-            output_width.max(1) as usize,
-            output_height.max(1) as usize,
-            false,
-        )
-    };
-    tex_desc.setUsage(usage);
-    tex_desc.setStorageMode(MTLStorageMode::Private);
-    let upscaled_tex = device.newTextureWithDescriptor(&tex_desc)?;
-
-    Some(MetalFxScaler {
-        scaler,
-        upscaled_tex,
-        input_width,
-        input_height,
-        output_width,
-        output_height,
-        color_format,
-    })
 }
 
 impl Presenter {
@@ -341,9 +256,9 @@ impl Presenter {
         out_h: u32,
         color_format: MTLPixelFormat,
     ) -> bool {
-        let supported = *self.metalfx_supported.get_or_insert_with(|| unsafe {
-            MTLFXSpatialScalerDescriptor::supportsDevice(&self.device)
-        });
+        let supported = *self
+            .metalfx_supported
+            .get_or_insert_with(|| metalfx::supports_metalfx(&self.device));
         if !supported {
             return false;
         }
@@ -364,7 +279,7 @@ impl Presenter {
             return false;
         }
 
-        let Some(scaler) = create_metalfx_scaler(
+        let Some(scaler) = metalfx::create_metalfx_scaler(
             &self.device,
             in_w,
             in_h,
@@ -517,13 +432,7 @@ impl Presenter {
 
         if use_metalfx {
             let mfx = self.metalfx.as_ref().expect("MetalFX scaler missing");
-            unsafe {
-                mfx.scaler.setColorTexture(Some(tex));
-                mfx.scaler.setOutputTexture(Some(&mfx.upscaled_tex));
-                mfx.scaler.setInputContentWidth(tex_w as usize);
-                mfx.scaler.setInputContentHeight(tex_h as usize);
-                mfx.scaler.encodeToCommandBuffer(&cmd);
-            }
+            mfx.encode(&cmd, tex, tex_w, tex_h);
         } else if use_lanczos {
             if let Some(up) = self.lanczos_tex.as_ref() {
                 let cb = FgCb {
@@ -604,73 +513,5 @@ impl Presenter {
             ProtocolObject::from_ref(&*drawable);
         cmd.presentDrawable(drawable_proto);
         cmd.commit();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use objc2_metal::{MTLCommandBufferStatus, MTLCreateSystemDefaultDevice};
-
-    /// Encodes a 640x360 -> 1280x720 MetalFX Spatial upscale on the default
-    /// Metal device and verifies the command buffer completes without errors
-    /// (run with `MTL_DEBUG_LAYER=1` to surface API validation failures).
-    #[test]
-    fn metalfx_spatial_scaler_encodes_640x360_to_1280x720() {
-        let Some(device) = MTLCreateSystemDefaultDevice() else {
-            eprintln!("No Metal device available; skipping MetalFX test");
-            return;
-        };
-        if !unsafe { MTLFXSpatialScalerDescriptor::supportsDevice(&device) } {
-            eprintln!("MetalFX Spatial unsupported on this device; skipping");
-            return;
-        }
-        let Some(queue) = device.newCommandQueue() else {
-            panic!("Failed to create Metal command queue");
-        };
-
-        let format = MTLPixelFormat::BGRA8Unorm;
-        let color_desc = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                format, 640, 360, false,
-            )
-        };
-        color_desc.setUsage(MTLTextureUsage::ShaderRead);
-        color_desc.setStorageMode(MTLStorageMode::Private);
-        let color_tex = device
-            .newTextureWithDescriptor(&color_desc)
-            .expect("Failed to create MetalFX input texture");
-
-        let mfx = create_metalfx_scaler(&device, 640, 360, 1280, 720, format)
-            .expect("MetalFX Spatial scaler creation failed for 640x360 -> 1280x720");
-
-        let cmd = queue
-            .commandBuffer()
-            .expect("Failed to create command buffer");
-        unsafe {
-            mfx.scaler.setColorTexture(Some(&color_tex));
-            mfx.scaler.setOutputTexture(Some(&mfx.upscaled_tex));
-            mfx.scaler.setInputContentWidth(640);
-            mfx.scaler.setInputContentHeight(360);
-            mfx.scaler.encodeToCommandBuffer(&cmd);
-        }
-        cmd.commit();
-        cmd.waitUntilCompleted();
-
-        let status = cmd.status();
-        let error = cmd.error();
-        assert_eq!(
-            status,
-            MTLCommandBufferStatus::Completed,
-            "MetalFX Spatial command buffer did not complete: {:?}",
-            error
-        );
-        assert!(
-            error.is_none(),
-            "MetalFX Spatial reported an error: {:?}",
-            error
-        );
-        assert_eq!(mfx.upscaled_tex.width(), 1280);
-        assert_eq!(mfx.upscaled_tex.height(), 720);
     }
 }
