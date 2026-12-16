@@ -9,10 +9,12 @@ pub mod shaders;
 pub mod telemetry;
 pub mod window_picker;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{MTLCreateSystemDefaultDevice, MTLCommandQueue, MTLDevice};
+use objc2_screen_capture_kit::SCWindow;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, WindowEvent};
@@ -20,31 +22,43 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId, WindowLevel};
 
-use crate::capture::ScreenCapture;
+use crate::capture::{ScreenCapture, WindowInfo};
 use crate::framegen::FrameGen;
-use crate::overlay::{set_native_overlay, snap_to_sc_rect};
+use crate::overlay::{
+    set_native_overlay, snap_to_sc_rect, PanelAction,
+};
 use crate::pacer::{PacerMath, TickKind};
 use crate::presenter::Presenter;
 use crate::settings::{FgMode, FgQuality, Settings, UpscaleMode};
 use crate::telemetry::Telemetry;
 
+const PANEL_WINDOW_WIDTH: f64 = 420.0;
+const PANEL_WINDOW_HEIGHT: f64 = 340.0;
+const COUNTDOWN_SECS: u64 = 5;
+const FOCUS_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+const F6_DEBOUNCE: Duration = Duration::from_millis(200);
+
 struct FlowScaleApp {
     settings: Settings,
     filter_arg: Option<String>,
     window: Option<Window>,
+    device: Option<Retained<ProtocolObject<dyn MTLDevice>>>,
+    queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
     presenter: Option<Presenter>,
     capture: Option<ScreenCapture>,
     framegen: Option<FrameGen>,
+    use_neural: bool,
     pacer: PacerMath,
     start_time: Instant,
     stats: Telemetry,
-    overlay_mode: bool,
     split_screen: bool,
     cap_30fps: bool,
     target_window_id: u32,
     target_pid: i32,
     last_capture_time: f64,
     last_bounds_sync: Instant,
+    countdown_deadline: Option<Instant>,
+    last_f6: Option<Instant>,
 }
 
 impl FlowScaleApp {
@@ -55,25 +69,60 @@ impl FlowScaleApp {
             settings,
             filter_arg,
             window: None,
+            device: None,
+            queue: None,
             presenter: None,
             capture: None,
             framegen: None,
+            use_neural: true,
             pacer: PacerMath::new(clamp_max, factor),
             start_time: Instant::now(),
             stats: Telemetry::new(),
-            overlay_mode: false,
             split_screen: false,
             cap_30fps: false,
             target_window_id: 0,
             target_pid: 0,
             last_capture_time: 0.0,
             last_bounds_sync: Instant::now(),
+            countdown_deadline: None,
+            last_f6: None,
         }
     }
 
     fn rebuild_pacer(&mut self) {
         let clamp_max = if self.settings.predictive { 1.06 } else { 1.0 };
         self.pacer = PacerMath::new(clamp_max, self.settings.fg_mode.factor());
+    }
+
+    fn cycle_mode(&mut self) {
+        self.settings.fg_mode = match self.settings.fg_mode {
+            FgMode::Off => FgMode::X2,
+            FgMode::X2 => FgMode::X3,
+            FgMode::X3 => FgMode::X4,
+            FgMode::X4 => FgMode::Off,
+        };
+        self.rebuild_pacer();
+    }
+
+    fn toggle_neural(&mut self) {
+        self.use_neural = !self.use_neural;
+        if let Some(fg) = &mut self.framegen {
+            fg.use_neural = self.use_neural;
+        }
+    }
+
+    fn cycle_quality(&mut self) {
+        self.settings.fg_quality = match self.settings.fg_quality {
+            FgQuality::Performance => FgQuality::Balanced,
+            FgQuality::Balanced => FgQuality::Quality,
+            FgQuality::Quality => FgQuality::Performance,
+        };
+        if let Some(fg) = &mut self.framegen {
+            fg.apply_settings(
+                self.settings.fg_quality,
+                self.settings.artifact_suppression,
+            );
+        }
     }
 
     /// Overlay geometry: the whole primary screen when `fullscreen_scale` is on
@@ -84,35 +133,285 @@ impl FlowScaleApp {
         } else if let Some(cap) = &self.capture {
             cap.target_bounds()
         } else {
-            (0.0, 0.0, 1920.0, 1080.0)
+            (0.0, 0.0, PANEL_WINDOW_WIDTH, PANEL_WINDOW_HEIGHT)
         }
     }
 
-    fn toggle_overlay_mode(&mut self) {
-        let (Some(win), Some(_cap)) = (&self.window, &self.capture) else {
+    fn countdown_secs(&self) -> Option<u8> {
+        self.countdown_deadline.map(|deadline| {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_default()
+                .as_secs_f64();
+            if remaining <= 0.0 {
+                1
+            } else {
+                remaining.ceil().clamp(1.0, COUNTDOWN_SECS as f64) as u8
+            }
+        })
+    }
+
+    fn start_countdown(&mut self) {
+        self.countdown_deadline = Some(Instant::now() + Duration::from_secs(COUNTDOWN_SECS));
+        println!(
+            "Starting capture countdown ({} seconds): switch to the target window.",
+            COUNTDOWN_SECS
+        );
+    }
+
+    /// F6 handler. Immediate capture when another app is frontmost; 5-second
+    /// countdown when FlowScale itself is focused. A short debounce prevents the
+    /// same key press being processed by both winit and the global CGEventTap.
+    fn toggle_capture_from_f6(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last_f6 {
+            if now.duration_since(last) < F6_DEBOUNCE {
+                return;
+            }
+        }
+        self.last_f6 = Some(now);
+
+        if self.capture.is_some() {
+            self.stop_capture();
+            return;
+        }
+
+        let self_pid = std::process::id() as i32;
+        let front_pid = overlay::frontmost_pid();
+
+        if self.countdown_deadline.is_some() {
+            if front_pid != 0 && front_pid != self_pid {
+                self.countdown_deadline = None;
+                println!("F6: capturing frontmost app PID {} immediately.", front_pid);
+                self.start_capture_for_pid(front_pid);
+            } else {
+                self.countdown_deadline = None;
+                println!("Capture countdown canceled.");
+            }
+            return;
+        }
+
+        if front_pid != 0 && front_pid != self_pid {
+            println!("F6: capturing frontmost app PID {} immediately.", front_pid);
+            self.start_capture_for_pid(front_pid);
+        } else {
+            self.start_countdown();
+        }
+    }
+
+    fn handle_panel_action(&mut self, action: PanelAction) {
+        match action {
+            PanelAction::ToggleCapture => {
+                if self.capture.is_some() {
+                    self.stop_capture();
+                } else if self.countdown_deadline.is_some() {
+                    self.countdown_deadline = None;
+                    println!("Capture countdown canceled.");
+                } else {
+                    self.start_countdown();
+                }
+            }
+            PanelAction::SetFgMode(mode) => {
+                self.settings.fg_mode = mode;
+                self.rebuild_pacer();
+            }
+            PanelAction::SetUseNeural(use_neural) => {
+                self.use_neural = use_neural;
+                if let Some(fg) = &mut self.framegen {
+                    fg.use_neural = use_neural;
+                }
+            }
+            PanelAction::SetQuality(quality) => {
+                self.settings.fg_quality = quality;
+                if let Some(fg) = &mut self.framegen {
+                    fg.apply_settings(quality, self.settings.artifact_suppression);
+                }
+            }
+            PanelAction::SetFullscreenScale(fullscreen) => {
+                self.settings.fullscreen_scale = fullscreen;
+                self.settings.upscale_mode = if fullscreen {
+                    UpscaleMode::Lanczos3
+                } else {
+                    UpscaleMode::Off
+                };
+            }
+        }
+    }
+
+    fn start_capture_for_pid(&mut self, pid: i32) {
+        match window_picker::find_window_by_pid(pid) {
+            Ok((target_win, info)) => self.start_capture(target_win, info),
+            Err(e) => println!("Failed to find a suitable window for PID {}: {}", pid, e),
+        }
+    }
+
+    fn start_capture_frontmost(&mut self) {
+        let pid = overlay::frontmost_pid();
+        let self_pid = std::process::id() as i32;
+        let result = if pid != 0 && pid != self_pid {
+            window_picker::find_window_by_pid(pid)
+        } else {
+            Err("FlowScale itself is frontmost".to_string())
+        };
+        let result = match result {
+            Ok(found) => Ok(found),
+            Err(e) => {
+                println!(
+                    "Frontmost window lookup failed ({}); falling back to select_target_window.",
+                    e
+                );
+                window_picker::select_target_window(self.filter_arg.as_deref())
+            }
+        };
+        match result {
+            Ok((target_win, info)) => self.start_capture(target_win, info),
+            Err(e) => println!("Failed to find a target window: {}", e),
+        }
+    }
+
+    fn start_capture(&mut self, target_win: Retained<SCWindow>, info: WindowInfo) {
+        let Some(win) = self.window.as_ref() else {
             return;
         };
-        self.overlay_mode = !self.overlay_mode;
+        let Some(device) = self.device.clone() else {
+            println!("Metal device unavailable");
+            return;
+        };
+        let Some(queue) = self.queue.clone() else {
+            println!("Metal command queue unavailable");
+            return;
+        };
 
-        if self.overlay_mode {
-            let (x, y, w, h) = self.overlay_bounds();
+        let scale = win.scale_factor();
+        let pixel_w = (info.width as f64 * scale).round().max(1.0) as u32;
+        let pixel_h = (info.height as f64 * scale).round().max(1.0) as u32;
+
+        let mut framegen = match FrameGen::new(
+            device.clone(),
+            queue,
+            pixel_w,
+            pixel_h,
+            self.settings.fg_quality,
+            self.settings.artifact_suppression,
+        ) {
+            Ok(fg) => fg,
+            Err(e) => {
+                println!("Failed to init FrameGen: {}", e);
+                return;
+            }
+        };
+        if !self.use_neural {
+            framegen.use_neural = false;
+        }
+        self.use_neural = framegen.use_neural;
+
+        let capture = match ScreenCapture::start(device, target_win, pixel_w, pixel_h, 60) {
+            Ok(cap) => cap,
+            Err(e) => {
+                println!("Failed to start ScreenCaptureKit: {}", e);
+                return;
+            }
+        };
+
+        self.target_window_id = info.window_id;
+        self.target_pid = info.owner_pid;
+        self.settings.target_window_id = Some(info.window_id);
+        self.settings.target_title = info.title.clone();
+        self.settings.target_app_name = info.app_name.clone();
+        self.capture = Some(capture);
+        self.framegen = Some(framegen);
+        self.countdown_deadline = None;
+        self.last_capture_time = 0.0;
+        self.rebuild_pacer();
+        self.start_time = Instant::now();
+        self.stats = Telemetry::new();
+        self.last_bounds_sync = Instant::now() - FOCUS_CHECK_INTERVAL;
+
+        let (x, y, w, h) = self.overlay_bounds();
+        let overlay_scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor())
+            .unwrap_or(scale);
+        let presenter_w = (w * overlay_scale).round().max(1.0) as u32;
+        let presenter_h = (h * overlay_scale).round().max(1.0) as u32;
+        if let Some(presenter) = &mut self.presenter {
+            presenter.resize(presenter_w, presenter_h, overlay_scale);
+        }
+
+        if let Some(win) = &self.window {
             win.set_decorations(false);
             win.set_window_level(WindowLevel::AlwaysOnTop);
+            set_native_overlay(win, true);
             win.set_outer_position(LogicalPosition::new(x, y));
             let _ = win.request_inner_size(LogicalSize::new(w, h));
-            set_native_overlay(win, true);
             snap_to_sc_rect(win, x, y, w, h);
-            println!(
-                "Overlay Mode ON: snapping borderless topmost click-through overlay to ({:.0}, {:.0}) {}x{}",
-                x, y, w, h
+            let _ = overlay::sync_control_panel(
+                win,
+                false,
+                &self.settings,
+                self.use_neural,
+                None,
+                true,
             );
-            println!("Press Ctrl+C in terminal to stop overlay mode.");
-        } else {
+            overlay::set_hud_visible(win, true);
+        }
+
+        let label = format!("{} — {}", info.app_name, info.title);
+        println!(
+            "Capturing: {} ({}x{} logical, {}x{} px) | F6: Stop | F7: Mode | F8: Engine | F9: Quality | F10: Split | Ctrl+Q: Quit",
+            label, info.width, info.height, pixel_w, pixel_h
+        );
+    }
+
+    fn stop_capture(&mut self) {
+        self.countdown_deadline = None;
+        if self.capture.is_none() && self.framegen.is_none() {
+            return;
+        }
+        self.capture = None;
+        self.framegen = None;
+        self.last_capture_time = 0.0;
+
+        let (_, _, screen_w, screen_h) = overlay::primary_screen_bounds();
+        let center_x = ((screen_w - PANEL_WINDOW_WIDTH) * 0.5).max(0.0);
+        let center_y = ((screen_h - PANEL_WINDOW_HEIGHT) * 0.5).max(0.0);
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor())
+            .unwrap_or(1.0);
+        if let Some(presenter) = &mut self.presenter {
+            presenter.resize(
+                (PANEL_WINDOW_WIDTH * scale).round().max(1.0) as u32,
+                (PANEL_WINDOW_HEIGHT * scale).round().max(1.0) as u32,
+                scale,
+            );
+        }
+
+        if let Some(win) = &self.window {
             set_native_overlay(win, false);
             win.set_decorations(true);
             win.set_window_level(WindowLevel::Normal);
-            println!("Overlay Mode OFF: restored standard window.");
+            win.set_title("FlowScale");
+            let _ = win.request_inner_size(LogicalSize::new(
+                PANEL_WINDOW_WIDTH,
+                PANEL_WINDOW_HEIGHT,
+            ));
+            win.set_outer_position(LogicalPosition::new(center_x, center_y));
+            overlay::set_hud_visible(win, false);
+            let _ = overlay::sync_control_panel(
+                win,
+                true,
+                &self.settings,
+                self.use_neural,
+                None,
+                false,
+            );
+            overlay::show_window_front(win);
         }
+
+        println!("Capture stopped: GPU resources released, returned to Control Panel.");
     }
 }
 
@@ -122,67 +421,29 @@ impl ApplicationHandler for FlowScaleApp {
             return;
         }
 
-        let (target_win, target_info) = match self.filter_arg.as_deref() {
-            // An explicit CLI filter always wins (optional fallback path).
-            Some(filter) => window_picker::select_target_window(Some(filter))
-                .expect("No suitable target window found"),
-            // Default UX: follow whatever app the user is looking at right now.
-            None => {
-                let pid = overlay::frontmost_pid();
-                window_picker::find_window_by_pid(pid).unwrap_or_else(|e| {
-                    println!(
-                        "Frontmost window lookup failed ({}); falling back to the first suitable window.",
-                        e
-                    );
-                    window_picker::select_target_window(None)
-                        .expect("No suitable target window found")
-                })
-            }
-        };
-        let label = format!("{} — {}", target_info.app_name, target_info.title);
-        self.target_window_id = target_info.window_id;
-        self.target_pid = target_info.owner_pid;
-        println!(
-            "Capturing: {} ({}x{}) | Hotkeys: [F6: Overlay, F7: Mode, F8: Engine, F9: Quality, F10: Split, Ctrl+Q: Quit]",
-            label, target_info.width, target_info.height
-        );
-
         let attrs = Window::default_attributes()
-            .with_title(format!("FlowScale-macOS | {}", label))
-            .with_inner_size(LogicalSize::new(target_info.width, target_info.height))
-            .with_decorations(!self.overlay_mode);
+            .with_title("FlowScale")
+            .with_inner_size(LogicalSize::new(PANEL_WINDOW_WIDTH, PANEL_WINDOW_HEIGHT))
+            .with_decorations(true);
         let window = event_loop
             .create_window(attrs)
             .expect("Failed to create window");
 
-        let scale = window.scale_factor();
-        let pixel_w = (target_info.width as f64 * scale).round() as u32;
-        let pixel_h = (target_info.height as f64 * scale).round() as u32;
-
         let device = MTLCreateSystemDefaultDevice().expect("No Metal device");
         let queue = device.newCommandQueue().expect("No Metal command queue");
-
         let presenter =
             Presenter::new(&window, &device, queue.clone()).expect("Failed to init Presenter");
-        let framegen = FrameGen::new(
-            device.clone(),
-            queue,
-            pixel_w,
-            pixel_h,
-            self.settings.fg_quality,
-            self.settings.artifact_suppression,
-        )
-        .expect("Failed to init FrameGen");
-
-        let capture = ScreenCapture::start(device, target_win, pixel_w, pixel_h, 60)
-            .expect("Failed to start ScreenCaptureKit");
 
         overlay::start_global_hotkeys();
         window.request_redraw();
+        println!(
+            "FlowScale ready | Press F6 to capture the frontmost app, or use the Control Panel. Hotkeys: [F6: Scale/Stop, F7: Mode, F8: Engine, F9: Quality, F10: Split, C: 30fps cap, Ctrl+Q: Quit]"
+        );
+
         self.window = Some(window);
+        self.device = Some(device);
+        self.queue = Some(queue);
         self.presenter = Some(presenter);
-        self.framegen = Some(framegen);
-        self.capture = Some(capture);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -192,35 +453,11 @@ impl ApplicationHandler for FlowScaleApp {
                 match event.logical_key {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
                     Key::Named(NamedKey::F6) => {
-                        self.toggle_overlay_mode();
+                        self.toggle_capture_from_f6();
                     }
-                    Key::Named(NamedKey::F7) => {
-                        self.settings.fg_mode = match self.settings.fg_mode {
-                            FgMode::Off => FgMode::X2,
-                            FgMode::X2 => FgMode::X3,
-                            FgMode::X3 => FgMode::X4,
-                            FgMode::X4 => FgMode::Off,
-                        };
-                        self.rebuild_pacer();
-                    }
-                    Key::Named(NamedKey::F8) => {
-                        if let Some(fg) = &mut self.framegen {
-                            fg.use_neural = !fg.use_neural;
-                        }
-                    }
-                    Key::Named(NamedKey::F9) => {
-                        self.settings.fg_quality = match self.settings.fg_quality {
-                            FgQuality::Performance => FgQuality::Balanced,
-                            FgQuality::Balanced => FgQuality::Quality,
-                            FgQuality::Quality => FgQuality::Performance,
-                        };
-                        if let Some(fg) = &mut self.framegen {
-                            fg.apply_settings(
-                                self.settings.fg_quality,
-                                self.settings.artifact_suppression,
-                            );
-                        }
-                    }
+                    Key::Named(NamedKey::F7) => self.cycle_mode(),
+                    Key::Named(NamedKey::F8) => self.toggle_neural(),
+                    Key::Named(NamedKey::F9) => self.cycle_quality(),
                     Key::Named(NamedKey::F10) => {
                         self.split_screen = !self.split_screen;
                     }
@@ -239,31 +476,10 @@ impl ApplicationHandler for FlowScaleApp {
             WindowEvent::RedrawRequested => {
                 for hk in overlay::drain_global_hotkeys() {
                     match hk {
-                        overlay::GlobalHotkey::ToggleOverlay => self.toggle_overlay_mode(),
-                        overlay::GlobalHotkey::CycleMode => {
-                            self.settings.fg_mode = match self.settings.fg_mode {
-                                FgMode::Off => FgMode::X2,
-                                FgMode::X2 => FgMode::X3,
-                                FgMode::X3 => FgMode::X4,
-                                FgMode::X4 => FgMode::Off,
-                            };
-                            self.rebuild_pacer();
-                        }
-                        overlay::GlobalHotkey::ToggleNeural => {
-                            if let Some(fg) = &mut self.framegen {
-                                fg.use_neural = !fg.use_neural;
-                            }
-                        }
-                        overlay::GlobalHotkey::CycleQuality => {
-                            self.settings.fg_quality = match self.settings.fg_quality {
-                                FgQuality::Performance => FgQuality::Balanced,
-                                FgQuality::Balanced => FgQuality::Quality,
-                                FgQuality::Quality => FgQuality::Performance,
-                            };
-                            if let Some(fg) = &mut self.framegen {
-                                fg.apply_settings(self.settings.fg_quality, self.settings.artifact_suppression);
-                            }
-                        }
+                        overlay::GlobalHotkey::ToggleOverlay => self.toggle_capture_from_f6(),
+                        overlay::GlobalHotkey::CycleMode => self.cycle_mode(),
+                        overlay::GlobalHotkey::ToggleNeural => self.toggle_neural(),
+                        overlay::GlobalHotkey::CycleQuality => self.cycle_quality(),
                         overlay::GlobalHotkey::ToggleSplit => {
                             self.split_screen = !self.split_screen;
                         }
@@ -273,30 +489,59 @@ impl ApplicationHandler for FlowScaleApp {
                         }
                     }
                 }
-                let overlay_bounds = if self.overlay_mode {
-                    Some(self.overlay_bounds())
+
+                // Countdown expiry -> capture whatever is frontmost now.
+                if let Some(deadline) = self.countdown_deadline {
+                    if Instant::now() >= deadline {
+                        self.countdown_deadline = None;
+                        self.start_capture_frontmost();
+                    }
+                }
+
+                // Poll native Control Panel controls while idle / counting down.
+                let panel_action = if let Some(win) = &self.window {
+                    overlay::sync_control_panel(
+                        win,
+                        self.capture.is_none(),
+                        &self.settings,
+                        self.use_neural,
+                        self.countdown_secs(),
+                        self.capture.is_some(),
+                    )
                 } else {
                     None
                 };
+                if let Some(action) = panel_action {
+                    self.handle_panel_action(action);
+                }
+
+                if self.capture.is_none() || self.framegen.is_none() {
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+
+                // Auto-hide overlay when another app is focused (Cmd+Tab), restore
+                // when the captured app is frontmost, and keep bounds synced.
+                if self.last_bounds_sync.elapsed() >= FOCUS_CHECK_INTERVAL {
+                    let bounds = self.overlay_bounds();
+                    if let Some(win) = &self.window {
+                        overlay::sync_overlay_with_target(
+                            win,
+                            self.target_window_id,
+                            self.target_pid,
+                            bounds,
+                        );
+                    }
+                    self.last_bounds_sync = Instant::now();
+                }
+
                 let (Some(capture), Some(fg), Some(presenter)) =
                     (&self.capture, &mut self.framegen, &self.presenter)
                 else {
                     return;
                 };
-
-                if let Some((x, y, w, h)) = overlay_bounds {
-                    if self.last_bounds_sync.elapsed().as_millis() >= 33 {
-                        if let Some(win) = &self.window {
-                            overlay::sync_overlay_with_target(
-                                win,
-                                self.target_window_id,
-                                self.target_pid,
-                                (x, y, w, h),
-                            );
-                        }
-                        self.last_bounds_sync = Instant::now();
-                    }
-                }
 
                 if let Some(frame) = capture.take_latest() {
                     let accept =
@@ -334,7 +579,9 @@ impl ApplicationHandler for FlowScaleApp {
                         presenter.present(tex, tex, split_x, true, use_lanczos);
                         self.stats.record_generated(gen_duration);
                     }
-                    TickKind::Skip => { std::thread::sleep(std::time::Duration::from_millis(1)); }
+                    TickKind::Skip => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
 
                 if let Some(hud_str) = self.stats.tick_hud(
@@ -346,9 +593,7 @@ impl ApplicationHandler for FlowScaleApp {
                 ) {
                     if let Some(win) = &self.window {
                         win.set_title(&hud_str);
-                        if self.overlay_mode {
-                            overlay::update_hud_text(win, &hud_str);
-                        }
+                        overlay::update_hud_text(win, &hud_str);
                     }
                 }
 

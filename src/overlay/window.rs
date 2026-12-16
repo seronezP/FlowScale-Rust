@@ -65,6 +65,8 @@ pub fn snap_to_sc_rect(window: &Window, sc_x: f64, sc_y: f64, sc_w: f64, sc_h: f
     }
 }
 
+const HUD_LABEL_TAG: isize = 0x48554431; // 'HUD1'
+
 pub fn update_hud_text(window: &Window, text: &str) {
     let Ok(handle) = window.window_handle() else {
         return;
@@ -85,17 +87,22 @@ pub fn update_hud_text(window: &Window, text: &str) {
         let subviews: *mut AnyObject = msg_send![ns_view, subviews];
         let count: usize = msg_send![subviews, count];
 
-        if count > 0 {
-            let label: *mut AnyObject = msg_send![subviews, objectAtIndex: 0usize];
-            let _: () = msg_send![label, setFrame: hud_rect];
-            let _: () = msg_send![label, setStringValue: &*ns_text];
-            return;
+        for i in 0..count {
+            let subview: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+            let tag: isize = msg_send![subview, tag];
+            if tag == HUD_LABEL_TAG {
+                let _: () = msg_send![subview, setFrame: hud_rect];
+                let _: () = msg_send![subview, setStringValue: &*ns_text];
+                let _: () = msg_send![subview, setHidden: false];
+                return;
+            }
         }
 
         let tf_cls = AnyClass::get(c"NSTextField").unwrap();
         let alloc: *mut AnyObject = msg_send![tf_cls, alloc];
         let label: *mut AnyObject = msg_send![alloc, initWithFrame: hud_rect];
 
+        let _: () = msg_send![label, setTag: HUD_LABEL_TAG];
         let _: () = msg_send![label, setBezeled: false];
         let _: () = msg_send![label, setDrawsBackground: true];
         let _: () = msg_send![label, setEditable: false];
@@ -116,6 +123,54 @@ pub fn update_hud_text(window: &Window, text: &str) {
         let _: () = msg_send![label, setStringValue: &*ns_text];
 
         let _: () = msg_send![ns_view, addSubview: label];
+    }
+}
+
+/// Shows or hides the telemetry HUD label without touching the Control Panel.
+pub fn set_hud_visible(window: &Window, visible: bool) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    unsafe {
+        let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
+        let subviews: *mut AnyObject = msg_send![ns_view, subviews];
+        let count: usize = msg_send![subviews, count];
+        for i in 0..count {
+            let subview: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+            let tag: isize = msg_send![subview, tag];
+            if tag == HUD_LABEL_TAG {
+                let _: () = msg_send![subview, setHidden: !visible];
+            }
+        }
+    }
+}
+
+/// Brings a window back to the front and makes it key (used when stopping
+/// capture after the overlay was hidden by Cmd+Tab auto-hide).
+pub fn show_window_front(window: &Window) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    unsafe {
+        let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
+        let ns_window: *mut AnyObject = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return;
+        }
+        if let Some(ns_app_cls) = AnyClass::get(c"NSApplication") {
+            let ns_app: *mut AnyObject = msg_send![ns_app_cls, sharedApplication];
+            if !ns_app.is_null() {
+                let _: () = msg_send![ns_app, activateIgnoringOtherApps: true];
+            }
+        }
+        let _: () = msg_send![ns_window, orderFrontRegardless];
+        let _: () = msg_send![ns_window, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
     }
 }
 
@@ -148,13 +203,14 @@ pub fn sync_overlay_with_target(
         }
 
         let front_pid = frontmost_pid();
-        if front_pid != target_pid {
+        let self_pid = std::process::id() as i32;
+        if front_pid == target_pid {
+            let _: () = msg_send![ns_window, orderFrontRegardless];
+            let (x, y, w, h) = fallback;
+            snap_to_sc_rect(window, x, y, w, h);
+        } else if front_pid != self_pid {
             let _: () = msg_send![ns_window, orderOut: std::ptr::null_mut::<AnyObject>()];
-            return;
         }
-        let _: () = msg_send![ns_window, orderFrontRegardless];
-        let (x, y, w, h) = fallback;
-        snap_to_sc_rect(window, x, y, w, h);
     }
 }
 
