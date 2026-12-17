@@ -45,6 +45,8 @@ struct PresentUniforms {
     offset: [f32; 2],
     split_x: f32,
     is_generated: i32,
+    crop_top: f32,
+    _pad: f32,
 }
 
 pub struct Presenter {
@@ -79,9 +81,12 @@ pub struct Presenter {
     /// Last `NSView::bounds` size (points) applied to the layer frame.
     layer_frame_size: Cell<(f64, f64)>,
     /// When `true` (fullscreen scaling / Lossless Scaling style), the present pass
-    /// always stretches the captured texture across 100% of the CAMetalLayer with
-    /// zero side margins, eliminating black bars on the right/bottom edges.
+    /// aspect-fits the captured texture centered inside the opaque CAMetalLayer
+    /// with a black matte and zero right-edge gap.
     fullscreen_scale: bool,
+    /// Top UV fraction of the capture texture skipped to crop the macOS
+    /// window titlebar / traffic-light buttons when upscaling a windowed game.
+    crop_top_uv: f32,
 }
 
 fn make_upscaled_texture(
@@ -227,6 +232,7 @@ impl Presenter {
             drawable_h: Cell::new(h),
             layer_frame_size: Cell::new((0.0, 0.0)),
             fullscreen_scale: false,
+            crop_top_uv: 0.0,
         })
     }
 
@@ -347,10 +353,17 @@ impl Presenter {
         self.fg_quality = quality;
     }
 
-    /// Sets whether fullscreen scaling is active. When `true`, `present` always
-    /// fills the entire drawable with zero side margins (no black bars).
+    /// Sets whether fullscreen scaling is active. When `true`, the layer becomes
+    /// opaque and `present` aspect-fits the capture centered on a black matte.
     pub fn set_fullscreen_scale(&mut self, fs: bool) {
         self.fullscreen_scale = fs;
+        self.layer.setOpaque(fs);
+    }
+
+    /// Sets the top UV fraction cropped from the captured texture to hide the
+    /// macOS window titlebar / traffic-light buttons in fullscreen upscale mode.
+    pub fn set_crop_top_uv(&mut self, crop: f32) {
+        self.crop_top_uv = crop;
     }
 
     pub fn present(
@@ -396,20 +409,13 @@ impl Presenter {
         let dst_aspect = out_w as f32 / out_h as f32;
         let aspect_diff = ((src_aspect - dst_aspect) / dst_aspect).abs();
 
-        let (vp_w, vp_h, vp_x, vp_y): (u32, u32, u32, u32) =
-            if self.fullscreen_scale {
-                // Fullscreen scaling: ALWAYS fill the entire drawable with zero
-                // side margins, regardless of aspect ratio mismatch. This
-                // eliminates the black vertical bar on the right edge when the
-                // captured window aspect (e.g. 1.681 for Minecraft 1708x1016)
-                // differs from the display aspect (e.g. 1.600 for 2880x1800).
-                // The viewport covers 100% of CAMetalLayer and uniforms are
-                // identity so the texture stretches cleanly across the full screen.
-                (out_w, out_h, 0, 0)
-            } else if aspect_diff <= 0.12 {
-                // Within 12% of display aspect: stretch to fill, zero margins.
-                (out_w, out_h, 0, 0)
-            } else if src_aspect > dst_aspect {
+        let (vp_w, vp_h, vp_x, vp_y): (u32, u32, u32, u32) = if self.fullscreen_scale {
+            // Fullscreen scaling: aspect-preserving fit centered inside the
+            // opaque fullscreen layer (solid black matte margins). Do NOT
+            // stretch to fill: the captured window aspect (e.g. 16:9) differs
+            // from the display aspect (e.g. 16:10), and stretching would
+            // distort the game.
+            if src_aspect > dst_aspect {
                 let w = out_w;
                 let h = ((out_w as f32 / src_aspect).round() as u32).clamp(1, out_h);
                 (w, h, (out_w - w) / 2, (out_h - h) / 2)
@@ -417,9 +423,22 @@ impl Presenter {
                 let h = out_h;
                 let w = ((out_h as f32 * src_aspect).round() as u32).clamp(1, out_w);
                 (w, h, (out_w - w) / 2, (out_h - h) / 2)
-            };
-        // Any leftover margins (windowed mode only) are cleared to alpha 0 above
-        // and composited transparently (non-opaque layer).
+            }
+        } else if aspect_diff <= 0.12 {
+            // Within 12% of display aspect: stretch to fill, zero margins.
+            (out_w, out_h, 0, 0)
+        } else if src_aspect > dst_aspect {
+            let w = out_w;
+            let h = ((out_w as f32 / src_aspect).round() as u32).clamp(1, out_h);
+            (w, h, (out_w - w) / 2, (out_h - h) / 2)
+        } else {
+            let h = out_h;
+            let w = ((out_h as f32 * src_aspect).round() as u32).clamp(1, out_w);
+            (w, h, (out_w - w) / 2, (out_h - h) / 2)
+        };
+        // Any leftover margins are cleared to alpha 1 (black matte) in
+        // fullscreen mode on an opaque layer, and to alpha 0 (transparent) in
+        // windowed mode.
 
         // Any mismatch between the capture texture and the aspect-fitted viewport
         // (fullscreen scaling of a smaller window, or a Retina capture capped at
@@ -473,6 +492,8 @@ impl Presenter {
             offset: [0.0, 0.0],
             split_x,
             is_generated: i32::from(is_generated),
+            crop_top: self.crop_top_uv,
+            _pad: 0.0,
         };
 
         let cmd = self
@@ -522,15 +543,15 @@ impl Presenter {
             let att = rpd.colorAttachments().objectAtIndexedSubscript(0);
             att.setTexture(Some(&dst_tex));
             att.setLoadAction(MTLLoadAction::Clear);
-            // Fully transparent clear so pixels outside the aspect-fitted
-            // viewport can never show up as opaque black bars around the
-            // edges of the overlay. (objc2-metal 0.3 exposes `MTLClearColor`
-            // as a plain struct, there is no `MTLClearColor::new`.)
+            // Opaque black matte in fullscreen upscale mode so the desktop /
+            // small game window underneath never bleeds through the aspect
+            // margins. Transparent clear (alpha 0) in windowed mode so the
+            // margins composite invisibly.
             att.setClearColor(MTLClearColor {
                 red: 0.0,
                 green: 0.0,
                 blue: 0.0,
-                alpha: 0.0,
+                alpha: if self.fullscreen_scale { 1.0 } else { 0.0 },
             });
             att.setStoreAction(MTLStoreAction::Store);
         }

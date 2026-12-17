@@ -6,7 +6,7 @@ This document summarizes the `reference_neural` directory structure as a referen
 
 ### Build (standard, no neural)
 ```powershell
-cd reference_neural
+cd reference_cpp
 cmake --preset windows-release
 cmake --build --preset windows-release
 ```
@@ -193,4 +193,4 @@ powershell -File scripts\build.ps1 -Neural  # dist\FlowScale-portable-neural.zip
 
 ---
 
-*This README summarizes the `reference_neural` directory (C++ / Direct3D 11 Windows) as the upstream reference for the FlowScale Rust + Metal macOS port.*
+*This README summarizes the `reference_cpp` directory (C++ / Direct3D 11 Windows) as the upstream reference for the FlowScale Rust + Metal macOS port.*

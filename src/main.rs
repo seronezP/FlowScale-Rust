@@ -281,6 +281,9 @@ impl FlowScaleApp {
                 if let Some(presenter) = &mut self.presenter {
                     presenter.set_fullscreen_scale(fullscreen);
                 }
+                if let Some(overlay) = &self.overlay_window {
+                    overlay::set_overlay_opaque(overlay, fullscreen);
+                }
             }
         }
     }
@@ -398,6 +401,7 @@ impl FlowScaleApp {
             presenter.set_fullscreen_scale(self.settings.fullscreen_scale);
             presenter.resize(presenter_w, presenter_h, overlay_scale);
         }
+        overlay::set_overlay_opaque(&overlay, self.settings.fullscreen_scale);
         self.last_overlay_pixels = (presenter_w, presenter_h);
         overlay.set_visible(true);
         let _ = overlay::sync_control_panel(
@@ -637,6 +641,31 @@ impl ApplicationHandler for FlowScaleApp {
                             bounds,
                             self.settings.fullscreen_scale,
                         );
+                    }
+
+                    // Crop the macOS titlebar / traffic-light buttons from the
+                    // captured texture when a windowed game is upscaled to
+                    // fullscreen. Uses the captured window's live bounds, which
+                    // differ from `bounds` (the full primary screen) whenever
+                    // `fullscreen_scale` is active.
+                    let capture_bounds = self
+                        .capture
+                        .as_ref()
+                        .map(|cap| cap.target_bounds())
+                        .unwrap_or(bounds);
+                    let (_, _, scr_w, scr_h) = overlay::primary_screen_bounds();
+                    let is_windowed = capture_bounds.2 < scr_w - 2.0
+                        || capture_bounds.3 < scr_h - 2.0;
+                    if let Some(pres) = &mut self.presenter {
+                        let crop_top = if self.settings.fullscreen_scale
+                            && is_windowed
+                            && capture_bounds.3 > 40.0
+                        {
+                            (28.0 / capture_bounds.3) as f32
+                        } else {
+                            0.0
+                        };
+                        pres.set_crop_top_uv(crop_top);
                     }
 
                     if (pixel_w, pixel_h) != self.last_overlay_pixels {

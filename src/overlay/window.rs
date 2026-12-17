@@ -66,6 +66,40 @@ unsafe fn apply_window_frame(ns_window: *mut AnyObject, rect: NSRect) {
     }
 }
 
+/// Sets the overlay window's transparency: fully opaque with a black
+/// background in fullscreen upscale mode (so the desktop / small game window
+/// underneath cannot bleed through the aspect-fit matte), or transparent again
+/// in windowed mode.
+pub fn set_overlay_opaque(window: &Window, opaque: bool) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    unsafe {
+        let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
+        if ns_view.is_null() {
+            return;
+        }
+        let ns_window: *mut AnyObject = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return;
+        }
+        let _: () = msg_send![ns_window, setOpaque: if opaque { Bool::YES } else { Bool::NO }];
+        if let Some(color_cls) = AnyClass::get(c"NSColor") {
+            let color: *mut AnyObject = if opaque {
+                msg_send![color_cls, blackColor]
+            } else {
+                msg_send![color_cls, clearColor]
+            };
+            if !color.is_null() {
+                let _: () = msg_send![ns_window, setBackgroundColor: color];
+            }
+        }
+    }
+}
+
 /// Configures the dedicated borderless overlay window once at creation.
 /// Never touches the Control Panel window, which owns all `NSPopUpButton`s.
 pub fn configure_overlay_window(window: &Window) {
@@ -366,11 +400,11 @@ pub fn sync_overlay_with_target(
             let _: () = msg_send![ns_window, orderFrontRegardless];
             if fullscreen_scale {
                 // When fullscreen scaling is active, pin the overlay to the full
-                // primary screen frame so it covers 100% of the display and
-                // eliminates the black vertical bar on the right edge. The
-                // fallback bounds (target window size) must NOT be used here
-                // because the captured window aspect (1.681) differs from the
-                // display aspect (1.600), leaving margins if we use them.
+                // primary screen frame exactly once so it covers 100% of the
+                // display and eliminates the black vertical bar on the right
+                // edge. The fallback bounds (target window size) must NOT be used
+                // here because the captured window aspect (1.681) differs from
+                // the display aspect (1.600), leaving margins if we use them.
                 let (_sx, _sy, sw, sh) = primary_screen_bounds();
                 apply_window_frame(
                     ns_window,
@@ -382,28 +416,6 @@ pub fn sync_overlay_with_target(
             } else {
                 let (x, y, w, h) = fallback;
                 snap_to_sc_rect(window, x, y, w, h);
-            }
-            // When the fallback bounds cover the full primary screen (fullscreen
-            // scaling mode), explicitly pin the NSWindow frame to
-            // `NSScreen::frame()` (not `visibleFrame()`, which excludes the menu
-            // bar / notch area). This guarantees zero side margins and no black
-            // bar on the right edge of the overlay.
-            let screen_cls = AnyClass::get(c"NSScreen");
-            if let Some(cls) = screen_cls {
-                let screens: *mut AnyObject = msg_send![cls, screens];
-                let count: usize = msg_send![screens, count];
-                if count > 0 {
-                    let first: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
-                    let screen_frame: NSRect = msg_send![first, frame];
-                    let (fx, fy, fw, fh) = fallback;
-                    if fx.abs() < 0.5
-                        && fy.abs() < 0.5
-                        && (fw - screen_frame.size.width).abs() < 1.0
-                        && (fh - screen_frame.size.height).abs() < 1.0
-                    {
-                        apply_window_frame(ns_window, screen_frame);
-                    }
-                }
             }
         } else if front_pid != self_pid {
             let _: () = msg_send![ns_window, orderOut: std::ptr::null_mut::<AnyObject>()];

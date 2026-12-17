@@ -8,6 +8,9 @@ struct PresentUniforms {
     float2 offset;
     float  splitX;
     int    isGenerated;
+    // Top UV fraction skipped to crop the macOS window titlebar / traffic
+    // lights when upscaling a windowed capture (0.0 = no crop).
+    float  cropTop;
 };
 
 struct VertexOut {
@@ -27,7 +30,8 @@ vertex VertexOut present_vs(
 
     VertexOut out;
     out.position = float4(ndc, 0.0f, 1.0f);
-    out.uv = pos;
+    // Crop the top titlebar strip when `cropTop > 0` (identity when 0).
+    out.uv = float2(pos.x, u.cropTop + pos.y * (1.0f - u.cropTop));
     return out;
 }
 
