@@ -152,7 +152,7 @@ impl Default for Settings {
             fg_quality: FgQuality::Performance,
             present_mode: PresentMode::VSync,
             upscale_mode: UpscaleMode::Lanczos3,
-            fullscreen_scale: true,
+            fullscreen_scale: false,
             predictive: true,
             artifact_suppression: 0.45,
             show_hud: true,

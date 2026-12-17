@@ -55,6 +55,10 @@ struct FlowScaleApp {
     target_pid: i32,
     last_capture_time: f64,
     last_bounds_sync: Instant,
+    /// Last `(pixel_w, pixel_h)` the capture stream, presenter, and frame
+    /// generator were sized for. Drives dynamic resizing when the target game
+    /// switches between windowed and fullscreen resolutions.
+    last_overlay_pixels: (u32, u32),
     countdown_deadline: Option<Instant>,
     last_f6: Option<Instant>,
 }
@@ -83,6 +87,7 @@ impl FlowScaleApp {
             target_pid: 0,
             last_capture_time: 0.0,
             last_bounds_sync: Instant::now(),
+            last_overlay_pixels: (0, 0),
             countdown_deadline: None,
             last_f6: None,
         }
@@ -273,6 +278,9 @@ impl FlowScaleApp {
                 } else {
                     UpscaleMode::Off
                 };
+                if let Some(presenter) = &mut self.presenter {
+                    presenter.set_fullscreen_scale(fullscreen);
+                }
             }
         }
     }
@@ -324,15 +332,26 @@ impl FlowScaleApp {
             return;
         };
 
-        let scale = overlay.scale_factor();
+        let scale = overlay::window_backing_scale(&overlay);
         let pixel_w = (info.width as f64 * scale).round().max(1.0) as u32;
         let pixel_h = (info.height as f64 * scale).round().max(1.0) as u32;
 
+        let capture = match ScreenCapture::start(device.clone(), target_win, pixel_w, pixel_h, 60) {
+            Ok(cap) => cap,
+            Err(e) => {
+                println!("Failed to start ScreenCaptureKit: {}", e);
+                return;
+            }
+        };
+
+        // Size FrameGen from the capped capture surface (not uncapped Retina
+        // pixels) so its textures always match the textures SCStream delivers.
+        let (cap_w, cap_h) = capture.capture_size();
         let mut framegen = match FrameGen::new(
             device.clone(),
             queue,
-            pixel_w,
-            pixel_h,
+            cap_w,
+            cap_h,
             self.settings.fg_quality,
             self.settings.artifact_suppression,
         ) {
@@ -343,14 +362,6 @@ impl FlowScaleApp {
             }
         };
         self.engine = framegen.set_engine(self.engine);
-
-        let capture = match ScreenCapture::start(device, target_win, pixel_w, pixel_h, 60) {
-            Ok(cap) => cap,
-            Err(e) => {
-                println!("Failed to start ScreenCaptureKit: {}", e);
-                return;
-            }
-        };
 
         self.target_window_id = info.window_id;
         self.target_pid = info.owner_pid;
@@ -367,7 +378,7 @@ impl FlowScaleApp {
         self.last_bounds_sync = Instant::now() - FOCUS_CHECK_INTERVAL;
 
         let (x, y, w, h) = self.overlay_bounds();
-        let overlay_scale = overlay.scale_factor();
+        let overlay_scale = overlay::window_backing_scale(&overlay);
         let presenter_w = (w * overlay_scale).round().max(1.0) as u32;
         let presenter_h = (h * overlay_scale).round().max(1.0) as u32;
 
@@ -378,15 +389,16 @@ impl FlowScaleApp {
         // `CAMetalLayer` drawable, dropping the frame rate.
         panel.set_visible(false);
         overlay.set_outer_position(LogicalPosition::new(x, y));
-        let _ = overlay.request_inner_size(LogicalSize::new(w, h));
         snap_to_sc_rect(&overlay, x, y, w, h);
         // Size the presenter from the bounds we just requested instead of
         // `inner_size()`, whose winit-side cache can still hold the pre-snap
         // geometry. Re-requesting the size here is what used to trigger a
         // `Resized` -> `setDrawableSize` storm on the overlay.
         if let Some(presenter) = &mut self.presenter {
+            presenter.set_fullscreen_scale(self.settings.fullscreen_scale);
             presenter.resize(presenter_w, presenter_h, overlay_scale);
         }
+        self.last_overlay_pixels = (presenter_w, presenter_h);
         overlay.set_visible(true);
         let _ = overlay::sync_control_panel(
             &panel,
@@ -422,6 +434,7 @@ impl FlowScaleApp {
         self.capture = None;
         self.framegen = None;
         self.last_capture_time = 0.0;
+        self.last_overlay_pixels = (0, 0);
 
         if let Some(overlay) = self.overlay_window.clone() {
             overlay::set_hud_visible(&overlay, false);
@@ -537,7 +550,11 @@ impl ApplicationHandler for FlowScaleApp {
                     (&mut self.presenter, &self.overlay_window)
                 {
                     if id == overlay.id() {
-                        presenter.resize(size.width, size.height, overlay.scale_factor());
+                        presenter.resize(
+                            size.width,
+                            size.height,
+                            overlay::window_backing_scale(overlay),
+                        );
                     }
                 }
             }
@@ -604,6 +621,14 @@ impl ApplicationHandler for FlowScaleApp {
                 // when the captured app is frontmost, and keep bounds synced.
                 if self.last_bounds_sync.elapsed() >= FOCUS_CHECK_INTERVAL {
                     let bounds = self.overlay_bounds();
+                    let scale = self
+                        .overlay_window
+                        .as_ref()
+                        .map(|w| overlay::window_backing_scale(w))
+                        .unwrap_or(1.0);
+                    let pixel_w = (bounds.2 * scale).round().max(1.0) as u32;
+                    let pixel_h = (bounds.3 * scale).round().max(1.0) as u32;
+
                     if let Some(win) = &self.overlay_window {
                         overlay::sync_overlay_with_target(
                             win,
@@ -612,6 +637,30 @@ impl ApplicationHandler for FlowScaleApp {
                             bounds,
                             self.settings.fullscreen_scale,
                         );
+                    }
+
+                    if (pixel_w, pixel_h) != self.last_overlay_pixels {
+                        self.last_overlay_pixels = (pixel_w, pixel_h);
+                        let mut cap_dims = None;
+                        if let Some(cap) = &mut self.capture {
+                            cap.update_size(pixel_w, pixel_h, 60);
+                            cap_dims = Some(cap.capture_size());
+                        }
+                        if let Some(pres) = &mut self.presenter {
+                            pres.resize(pixel_w, pixel_h, scale);
+                        }
+                        if let (Some(fg), Some((cap_w, cap_h))) =
+                            (&mut self.framegen, cap_dims)
+                        {
+                            if let Err(e) = fg.resize(cap_w, cap_h) {
+                                eprintln!(
+                                    "[FrameGen] resize to {}x{} failed: {}; keeping previous size",
+                                    cap_w, cap_h, e
+                                );
+                            } else {
+                                fg.reset_history();
+                            }
+                        }
                     }
                     self.last_bounds_sync = Instant::now();
                 }
@@ -636,6 +685,7 @@ impl ApplicationHandler for FlowScaleApp {
                 // clock here would let SCStream overflow and drop ~40% of frames,
                 // so flush `[A, B]`'s pending generated slot immediately instead of
                 // stalling. With <2 queued we still finish the segment in order.
+                self.pacer.adjust_for_queue_depth(capture.queue_len());
                 let backlogged = capture.queue_len() >= 2;
                 if backlogged {
                     if let Some(decision) = self.pacer.force_pending_generated() {
@@ -645,6 +695,26 @@ impl ApplicationHandler for FlowScaleApp {
                         if presenter.present(tex, tex, split_x, true, use_lanczos) {
                             self.stats.record_generated(gen_duration);
                         }
+                        if let Some(hud_str) = self.stats.tick_hud(
+                            self.settings.fg_mode.name(),
+                            fg.engine,
+                            fg.is_fallback(),
+                            self.settings.fg_quality.name(),
+                            self.cap_30fps,
+                            self.split_screen,
+                            presenter.metalfx_active(),
+                        ) {
+                            if let Some(win) = &self.overlay_window {
+                                win.set_title(&hud_str);
+                                overlay::update_hud_text(win, &hud_str);
+                            }
+                        }
+                        // At most one present per RedrawRequested: let the next
+                        // display-paced redraw pop/tick the following frame.
+                        if let Some(win) = &self.overlay_window {
+                            win.request_redraw();
+                        }
+                        return;
                     }
                 }
 

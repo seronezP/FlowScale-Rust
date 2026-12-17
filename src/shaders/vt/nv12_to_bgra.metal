@@ -14,17 +14,20 @@ static inline float3 VtYcbcrToRgbVideo(float y, float2 uv) {
 }
 
 kernel void nv12_to_bgra(
-    texture2d<float, access::read>  srcY  [[texture(0)]],
-    texture2d<float, access::read>  srcUV [[texture(1)]],
-    texture2d<float, access::write> dst   [[texture(2)]],
+    texture2d<float, access::read>   srcY  [[texture(0)]],
+    texture2d<float, access::sample> srcUV [[texture(1)]],
+    texture2d<float, access::write>  dst   [[texture(2)]],
     uint2 gid [[thread_position_in_grid]])
 {
+    constexpr sampler uv_sampler(coord::normalized, address::clamp_to_edge, filter::linear);
+
     const uint w = dst.get_width();
     const uint h = dst.get_height();
     if (gid.x >= w || gid.y >= h) return;
 
     const float y = srcY.read(gid).r;
-    const float2 uv = srcUV.read(uint2(gid.x / 2u, gid.y / 2u)).rg;
+    const float2 uv_coord = (float2(gid) + 0.5f) / float2(w, h);
+    const float2 uv = srcUV.sample(uv_sampler, uv_coord).rg;
     const float3 rgb = VtYcbcrToRgbVideo(y, uv);
     dst.write(float4(rgb, 1.0f), gid);
 }

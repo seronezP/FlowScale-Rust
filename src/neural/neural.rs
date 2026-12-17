@@ -17,6 +17,7 @@ use super::gpu::{self, NeuralCb};
 use super::weights;
 
 pub struct NeuralFlowGen {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pso_flow: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pso_warp: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -104,6 +105,7 @@ impl NeuralFlowGen {
         );
 
         Ok(Self {
+            device: device.clone(),
             queue,
             pso_flow,
             pso_warp,
@@ -129,6 +131,29 @@ impl NeuralFlowGen {
             performance_mode: false,
             ping_pong: false,
         })
+    }
+
+    /// Reallocates the full-resolution output ping-pong textures for a new
+    /// source resolution. The internal FlowMaskLite inference grid stays on
+    /// its compact fixed resolution (`arr_w x arr_h`), so only the outputs
+    /// need to follow the captured frame size.
+    pub fn resize(&mut self, full_w: u32, full_h: u32) -> Result<(), String> {
+        if full_w == 0 || full_h == 0 {
+            return Err(format!("Invalid neural dimensions: {}x{}", full_w, full_h));
+        }
+        if (full_w, full_h) == (self.full_w, self.full_h) {
+            return Ok(());
+        }
+        let out_tex = gpu::make_2d_tex(&self.device, full_w, full_h, MTLPixelFormat::BGRA8Unorm)?;
+        let out_tex_b =
+            gpu::make_2d_tex(&self.device, full_w, full_h, MTLPixelFormat::BGRA8Unorm)?;
+        self.out_tex = out_tex;
+        self.out_tex_b = out_tex_b;
+        self.full_w = full_w;
+        self.full_h = full_h;
+        self.ping_pong = false;
+        self.pyramid_valid = false;
+        Ok(())
     }
 
     pub fn invalidate_pyramid(&mut self) {
@@ -187,7 +212,6 @@ impl NeuralFlowGen {
                     &self.feat_a,
                     false,
                 );
-                a_is_src = true;
                 self.run_block(
                     &cmd,
                     prev_tex,

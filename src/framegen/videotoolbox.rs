@@ -18,10 +18,14 @@ use std::ptr::NonNull;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::AnyThread;
-use objc2_core_foundation::CFDictionary;
+use objc2_core_foundation::{
+    kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionary, CFNumber,
+    CFNumberType, CFString,
+};
 use objc2_core_media::{CMTime, CMTimeFlags};
 use objc2_core_video::{
-    CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer, CVPixelBufferPool,
+    kCVMetalTextureUsage, CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture,
+    CVPixelBuffer, CVPixelBufferPool,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 use objc2_metal::{
@@ -65,6 +69,7 @@ struct VtInput {
 
 /// Apple VideoToolbox low-latency frame interpolation engine.
 pub struct VtFrameGen {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     w: u32,
     h: u32,
@@ -145,6 +150,7 @@ impl VtFrameGen {
         let out_tex = make_output_texture(&device, w, h)?;
 
         Ok(Self {
+            device,
             queue,
             w,
             h,
@@ -186,6 +192,19 @@ impl VtFrameGen {
         } else {
             None
         }
+    }
+
+    /// Rebuilds the VideoToolbox session for a new source resolution. The
+    /// `VTLowLatencyFrameInterpolationConfiguration` binds the frame size at
+    /// session start, so a fullscreen/windowed transition needs a fresh
+    /// session. History is dropped with the old session.
+    pub fn resize(&mut self, w: u32, h: u32) -> Result<(), String> {
+        if (w, h) == (self.w, self.h) {
+            return Ok(());
+        }
+        let rebuilt = Self::new(self.device.clone(), self.queue.clone(), w, h)?;
+        *self = rebuilt;
+        Ok(())
     }
 
     /// Drops the previous/current pair so the next two real frames restart the
@@ -503,13 +522,40 @@ fn create_plane_texture(
     height: usize,
     plane: usize,
 ) -> Result<PlaneTexture, String> {
+    // Explicitly request `MTLTextureUsage::ShaderRead` so the NV12 planes are
+    // valid for `access::sample` / `access::read` in the VT conversion shaders
+    // under Metal API validation (rather than relying on the implicit default).
+    let usage_value = MTLTextureUsage::ShaderRead.0 as i64;
+    let usage_number = unsafe {
+        CFNumber::new(
+            None,
+            CFNumberType::SInt64Type,
+            &usage_value as *const i64 as *const std::ffi::c_void,
+        )
+    }
+    .ok_or_else(|| format!("Failed to create CVMetalTextureUsage number (plane {})", plane))?;
+    let usage_key = unsafe { kCVMetalTextureUsage as *const CFString as *const std::ffi::c_void };
+    let mut keys = [usage_key];
+    let mut values = [&*usage_number as *const CFNumber as *const std::ffi::c_void];
+    let attributes = unsafe {
+        CFDictionary::new(
+            None,
+            keys.as_mut_ptr(),
+            values.as_mut_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        )
+    }
+    .ok_or_else(|| format!("Failed to create CVMetalTexture attributes (plane {})", plane))?;
+
     let mut out: *mut CVMetalTexture = std::ptr::null_mut();
     let ret = unsafe {
         CVMetalTextureCache::create_texture_from_image(
             None,
             cache,
             pb,
-            None,
+            Some(&attributes),
             format,
             width,
             height,
@@ -526,6 +572,12 @@ fn create_plane_texture(
     let image = unsafe { Retained::retain(out).unwrap() };
     let texture = CVMetalTextureGetTexture(&image)
         .ok_or_else(|| format!("CVMetalTextureGetTexture returned null (plane {})", plane))?;
+    if !texture.usage().contains(MTLTextureUsage::ShaderRead) {
+        return Err(format!(
+            "CVMetalTexture plane {} is missing MTLTextureUsage::ShaderRead",
+            plane
+        ));
+    }
     Ok((texture, image))
 }
 

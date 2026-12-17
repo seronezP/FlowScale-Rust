@@ -2,12 +2,69 @@ use objc2::msg_send;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::ffi::c_void;
 use winit::window::Window;
 
 /// `NSScreenSaverWindowLevel` / `CGWindowLevelForKey(kCGScreenSaverWindowLevelKey)`.
 /// This is intentionally far above `NSStatusWindowLevel` (25), so borderless
 /// fullscreen games (Minecraft/LWJGL/SDL) cannot cover the overlay.
 const OVERLAY_WINDOW_LEVEL: isize = 1000;
+
+/// Real-time backing scale factor read straight from the `NSWindow`.
+///
+/// `winit` caches `Window::scale_factor()` and can keep returning the value from
+/// before a display-mode switch (exclusive fullscreen at `1280x800` /
+/// `1440x900`), which would size the capture stream and the presenter from a
+/// stale scale. `NSWindow::backingScaleFactor` always reflects the current
+/// display configuration, so it is the authoritative source here.
+pub fn window_backing_scale(window: &Window) -> f64 {
+    let cached = window.scale_factor();
+    let Ok(handle) = window.window_handle() else {
+        return cached;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return cached;
+    };
+    unsafe {
+        let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
+        if ns_view.is_null() {
+            return cached;
+        }
+        let ns_window: *mut AnyObject = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return cached;
+        }
+        let scale: f64 = msg_send![ns_window, backingScaleFactor];
+        if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            cached
+        }
+    }
+}
+
+/// Applies a native window frame and immediately mirrors it onto the window's
+/// `contentView`.
+///
+/// `Presenter::sync_layer_frame` reads `NSView::bounds` to keep the
+/// `CAMetalLayer` frame matched to the host view. A native `NSWindow::setFrame:`
+/// alone can leave the content view on its previous size until AppKit's next
+/// layout pass, which shows up as a cropped / stretched overlay right after a
+/// fullscreen transition, so the content view is resized here explicitly.
+///
+/// # Safety
+/// `ns_window` must be a valid `NSWindow` pointer.
+unsafe fn apply_window_frame(ns_window: *mut AnyObject, rect: NSRect) {
+    let _: () = msg_send![ns_window, setFrame: rect, display: Bool::NO];
+    let content: *mut AnyObject = msg_send![ns_window, contentView];
+    if !content.is_null() {
+        let content_bounds = NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(rect.size.width, rect.size.height),
+        );
+        let _: () = msg_send![content, setFrame: content_bounds];
+    }
+}
 
 /// Configures the dedicated borderless overlay window once at creation.
 /// Never touches the Control Panel window, which owns all `NSPopUpButton`s.
@@ -91,13 +148,13 @@ pub fn snap_to_sc_rect(window: &Window, sc_x: f64, sc_y: f64, sc_w: f64, sc_h: f
             _ => target_rect,
         };
         let _: () = msg_send![ns_window, setFrame: target_rect, display: Bool::NO];
+        // `NSWindow` has no `-bounds` selector (only `NSView` does); asking the
+        // window for one raises `unrecognized selector`. Mirror the frame we
+        // just applied onto the content view so `Presenter::sync_layer_frame`
+        // always reads the up-to-date `NSView::bounds`.
         let content: *mut AnyObject = msg_send![ns_window, contentView];
         if !content.is_null() {
-            // `NSWindow` has no `-bounds` selector (only `NSView` does); asking the
-            // window for one raises `unrecognized selector`. Size the content view
-            // from the target rect we just applied instead.
-            let content_bounds =
-                NSRect::new(NSPoint::new(0.0, 0.0), target_rect.size);
+            let content_bounds = NSRect::new(NSPoint::new(0.0, 0.0), target_rect.size);
             let _: () = msg_send![content, setFrame: content_bounds];
         }
     }
@@ -308,35 +365,20 @@ pub fn sync_overlay_with_target(
         if front_pid == target_pid {
             let _: () = msg_send![ns_window, orderFrontRegardless];
             if fullscreen_scale {
-                // When fullscreen scaling is active, pin the overlay to the
-                // full primary screen frame so it covers 100% of the display
-                // and eliminates the black vertical bar on the right edge.
-                // The fallback bounds (target window size) must NOT be used here
+                // When fullscreen scaling is active, pin the overlay to the full
+                // primary screen frame so it covers 100% of the display and
+                // eliminates the black vertical bar on the right edge. The
+                // fallback bounds (target window size) must NOT be used here
                 // because the captured window aspect (1.681) differs from the
                 // display aspect (1.600), leaving margins if we use them.
-                let (sx, sy, sw, sh) = fallback;
-                let (px, py, pw, ph) = primary_screen_bounds();
-                // Only apply if the fallback roughly matches screen size;
-                // otherwise explicitly force the screen frame.
-                if sw.abs() < 0.5
-                    && sh.abs() < 0.5
-                    && (pw - sw).abs() < 1.0
-                    && (ph - sh).abs() < 1.0
-                {
-                    // Fallback already ~matches screen; snap to it.
-                    let _: ()
-                        = msg_send![ns_window, setFrame: NSRect::new(
-                            NSPoint::new(sx, py - sh),
-                            NSSize::new(sw.max(1.0), sh.max(1.0)),
-                        ), display: Bool::NO];
-                } else {
-                    // Force full-screen frame to eliminate right-edge bar.
-                    let _: ()
-                        = msg_send![ns_window, setFrame: NSRect::new(
-                            NSPoint::new(0.0, 0.0),
-                            NSSize::new(pw, ph),
-                        ), display: Bool::NO];
-                }
+                let (_sx, _sy, sw, sh) = primary_screen_bounds();
+                apply_window_frame(
+                    ns_window,
+                    NSRect::new(
+                        NSPoint::new(0.0, 0.0),
+                        NSSize::new(sw.max(1.0), sh.max(1.0)),
+                    ),
+                );
             } else {
                 let (x, y, w, h) = fallback;
                 snap_to_sc_rect(window, x, y, w, h);
@@ -359,8 +401,7 @@ pub fn sync_overlay_with_target(
                         && (fw - screen_frame.size.width).abs() < 1.0
                         && (fh - screen_frame.size.height).abs() < 1.0
                     {
-                        let _: () =
-                            msg_send![ns_window, setFrame: screen_frame, display: Bool::NO];
+                        apply_window_frame(ns_window, screen_frame);
                     }
                 }
             }
@@ -407,6 +448,90 @@ pub fn primary_screen_bounds() -> (f64, f64, f64, f64) {
             1080.0
         };
         (0.0, 0.0, w, h)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+// Minimal CoreGraphics / CoreFoundation FFI for live WindowServer bounds,
+// intentionally declared here rather than adding a new crate to Cargo.toml.
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
+    fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> bool;
+    static kCGWindowBounds: *const c_void;
+    fn CFArrayGetCount(the_array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+    fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFRelease(cf: *const c_void);
+}
+
+/// `kCGWindowListOptionIncludingWindow` (1 << 3).
+const CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
+
+/// Reads the real-time logical bounds `(x, y, width, height)` of a window
+/// (top-left ScreenCaptureKit coordinates) directly from the WindowServer.
+/// `SCWindow::frame()` is cached and can stay stale after fullscreen/windowed
+/// transitions; this query always reflects the live window geometry.
+pub fn live_window_bounds(window_id: u32) -> Option<(f64, f64, f64, f64)> {
+    if window_id == 0 {
+        return None;
+    }
+    unsafe {
+        let list =
+            CGWindowListCopyWindowInfo(CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, window_id);
+        if list.is_null() {
+            return None;
+        }
+        let count = CFArrayGetCount(list);
+        let mut result = None;
+        if count > 0 {
+            let dict = CFArrayGetValueAtIndex(list, 0);
+            if !dict.is_null() && !kCGWindowBounds.is_null() {
+                let bounds_ref = CFDictionaryGetValue(dict, kCGWindowBounds);
+                if !bounds_ref.is_null() {
+                    let mut rect = CGRect {
+                        origin: CGPoint { x: 0.0, y: 0.0 },
+                        size: CGSize {
+                            width: 0.0,
+                            height: 0.0,
+                        },
+                    };
+                    if CGRectMakeWithDictionaryRepresentation(bounds_ref, &mut rect)
+                        && rect.size.width > 0.0
+                        && rect.size.height > 0.0
+                    {
+                        result = Some((
+                            rect.origin.x,
+                            rect.origin.y,
+                            rect.size.width,
+                            rect.size.height,
+                        ));
+                    }
+                }
+            }
+        }
+        CFRelease(list);
+        result
     }
 }
 

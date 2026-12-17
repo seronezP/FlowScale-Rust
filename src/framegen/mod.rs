@@ -69,17 +69,20 @@ impl FrameGen {
             match VtFrameGen::new(device.clone(), queue.clone(), src_w, src_h) {
                 Ok(v) => Some(v),
                 Err(e) => {
-                    eprintln!(
+                    let msg = format!(
                         "VT engine unavailable ({}); falling back internally to CLASSIC optical flow (badge VT*).",
                         e
                     );
+                    eprintln!("{}", msg);
+                    println!("{}", msg);
                     None
                 }
             }
         } else {
-            eprintln!(
-                "VT engine unsupported on this macOS version; falling back internally to CLASSIC optical flow (badge VT*)."
-            );
+            let msg = "VT engine unsupported on this macOS version (VTLowLatencyFrameInterpolationConfiguration::isSupported() == false); falling back internally to CLASSIC optical flow (badge VT*)."
+                .to_string();
+            eprintln!("{}", msg);
+            println!("{}", msg);
             None
         };
 
@@ -173,6 +176,56 @@ impl FrameGen {
         if let Some(n) = &mut self.neural {
             n.performance_mode = quality == FgQuality::Performance;
         }
+    }
+
+    /// Resizes every backend to a new captured source resolution (e.g. the
+    /// target game entering exclusive fullscreen at `1280x800` / `1440x900`).
+    ///
+    /// `ClassicFlowGen` and `NeuralFlowGen` reallocate only their
+    /// resolution-bound textures, reusing compiled pipeline states. The VT
+    /// engine binds its frame size when its VideoToolbox session starts, so it
+    /// is rebuilt; if that fails (e.g. odd dimensions) VT falls back internally
+    /// to CLASSIC without changing the selected engine, matching the existing
+    /// initialization behavior. History is reset so stale frames from the old
+    /// resolution are never blended with the new one.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        if (w, h) == (self.width(), self.height()) {
+            return Ok(());
+        }
+
+        self.classic.resize(w, h)?;
+
+        if let Some(neural) = &mut self.neural {
+            if let Err(e) = neural.resize(w, h) {
+                eprintln!(
+                    "NEURAL resize failed ({}x{}: {}); falling back internally to CLASSIC optical flow (badge NEURAL*).",
+                    w, h, e
+                );
+                self.neural = None;
+            }
+        }
+
+        if let Some(mut vt) = self.vt.take() {
+            match vt.resize(w, h) {
+                Ok(()) => {
+                    self.vt = Some(vt);
+                    self.vt_failed = false;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "VT resize failed ({}x{}: {}); falling back internally to CLASSIC optical flow (badge VT*).",
+                        w, h, e
+                    );
+                    self.vt_failed = true;
+                }
+            }
+        }
+
+        self.reset_history();
+        println!("[FrameGen] resized -> {}x{}", w, h);
+        Ok(())
     }
 
     pub fn reset_history(&mut self) {

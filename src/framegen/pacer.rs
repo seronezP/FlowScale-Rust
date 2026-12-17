@@ -319,6 +319,24 @@ impl PacerMath {
         })
     }
 
+    /// Gentle queue-depth proportional controller that absorbs small clock
+    /// drift between the source frame rate and display refresh before the
+    /// capture ring needs `force_pending_generated()`.
+    pub fn adjust_for_queue_depth(&mut self, queue_len: usize) {
+        if self.segment_span <= 1e-5 {
+            return;
+        }
+        const MIN_SPAN: f64 = 1.0 / 240.0;
+        const MAX_SPAN: f64 = 0.100;
+        if queue_len == 0 {
+            // Consumer slightly too fast: stretch the segment by 0.5%.
+            self.segment_span = (self.segment_span * 1.005).min(MAX_SPAN);
+        } else if queue_len >= 2 {
+            // Consumer slightly too slow: shorten the segment by 0.5%.
+            self.segment_span = (self.segment_span * 0.995).max(MIN_SPAN);
+        }
+    }
+
     pub fn latest_arrival(&self) -> f64 {
         if self.have_frame {
             self.latest_arrival
@@ -726,6 +744,28 @@ mod tests {
                 after_cap
             );
         }
+    }
+
+    #[test]
+    fn test_pacer_queue_depth_controller_nudges_span() {
+        let span = 1.0 / 30.0;
+        let mut fast = PacerMath::new(1.06, 2);
+        fast.on_source_frame(0.0);
+        fast.on_source_frame(span);
+        let base = fast.segment_span;
+        fast.adjust_for_queue_depth(0);
+        assert!((fast.segment_span - base * 1.005).abs() < 1e-9);
+
+        let mut slow = PacerMath::new(1.06, 2);
+        slow.on_source_frame(0.0);
+        slow.on_source_frame(span);
+        let base = slow.segment_span;
+        slow.adjust_for_queue_depth(2);
+        assert!((slow.segment_span - base * 0.995).abs() < 1e-9);
+
+        // Queue depth 1 is the neutral band: no nudge.
+        slow.adjust_for_queue_depth(1);
+        assert!((slow.segment_span - base * 0.995).abs() < 1e-9);
     }
 
     #[test]

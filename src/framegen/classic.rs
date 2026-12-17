@@ -228,6 +228,42 @@ impl ClassicFlowGen {
         }
     }
 
+    /// Reallocates every capture-sized resource for a new source resolution
+    /// (e.g. the target game switching from a windowed `800x500` frame into
+    /// `1280x800` / `1440x900` fullscreen) while reusing the compiled pipeline
+    /// states and samplers.
+    pub fn resize(&mut self, src_w: u32, src_h: u32) -> Result<(), String> {
+        if src_w == 0 || src_h == 0 {
+            return Err(format!("Invalid source dimensions: {}x{}", src_w, src_h));
+        }
+        if (src_w, src_h) == (self.w, self.h) {
+            return Ok(());
+        }
+
+        let (gw, gh) = grid_dims(src_w, src_h, self.grid_step);
+        let (rw, rh) = level_dims(src_w, src_h, self.refine_div);
+
+        let a = build_y_chain(&self.device, src_w, src_h)?;
+        let b = build_y_chain(&self.device, src_w, src_h)?;
+        let flow_ab = FlowField::new(&self.device, gw, gh, rw, rh)?;
+        let flow_ba = FlowField::new(&self.device, gw, gh, rw, rh)?;
+        let out = make_texture(&self.device, src_w, src_h, MTLPixelFormat::BGRA8Unorm)?;
+
+        self.a = a;
+        self.b = b;
+        self.flow_ab = flow_ab;
+        self.flow_ba = flow_ba;
+        self.out = out;
+        self.w = src_w;
+        self.h = src_h;
+        self.gw = gw;
+        self.gh = gh;
+        self.rw = rw;
+        self.rh = rh;
+        self.reset_history();
+        Ok(())
+    }
+
     pub fn reset_history(&mut self) {
         self.has_prev = false;
         self.has_cur = false;

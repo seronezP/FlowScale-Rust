@@ -24,6 +24,17 @@ use crate::shaders::{
     compile_kernel, compile_library, FgCb, LANCZOS3_KERNEL, LANCZOS3_SHADER, PRESENT_SHADER,
 };
 
+// Minimal CoreGraphics FFI for assigning an explicit sRGB color space to the
+// `CAMetalLayer`. Without it, macOS WindowServer composites the non-opaque
+// overlay with a washed-out gamma. Intentionally declared here instead of
+// pulling `objc2-core-graphics` into `Cargo.toml`.
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    static kCGColorSpaceSRGB: *const c_void;
+    fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut c_void;
+    fn CGColorSpaceRelease(space: *mut c_void);
+}
+
 /// Lanczos-3 upscale compute threadgroup edge (16x16 threads).
 const LANCZOS_TG: usize = 16;
 
@@ -110,10 +121,20 @@ impl Presenter {
         // which shows up as a black bar on the right edge (notched MacBooks /
         // slight aspect-ratio mismatch). Keep it non-opaque.
         layer.setOpaque(false);
-        layer.setDisplaySyncEnabled(false);
-        // Triple-buffering prevents VSync from stalling the main loop when
-        // presenting Real + Generated frames back-to-back, which would halve
-        // the captured input FPS (31 FPS game -> 18.8 FPS FlowScale).
+        // Assign an explicit sRGB color space so WindowServer composites the
+        // transparent overlay with the same gamma as the BGRA8Unorm capture
+        // texture and MetalFX Spatial Perceptual output (no washed-out grays).
+        unsafe {
+            let cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if !cs.is_null() {
+                let _: () = msg_send![&*layer, setColorspace: cs];
+                CGColorSpaceRelease(cs);
+            }
+        }
+        // Display-synced presentation paces `nextDrawable()` to the refresh
+        // rate. Triple-buffering (3 drawables) keeps capture from stalling
+        // while giving the compositor enough headroom for smooth cadence.
+        layer.setDisplaySyncEnabled(true);
         layer.setMaximumDrawableCount(3);
         layer.setContentsScale(window.scale_factor());
         layer.setDrawableSize(NSSize::new(w as f64, h as f64));
@@ -205,7 +226,7 @@ impl Presenter {
             drawable_w: Cell::new(w),
             drawable_h: Cell::new(h),
             layer_frame_size: Cell::new((0.0, 0.0)),
-            fullscreen_scale: true,
+            fullscreen_scale: false,
         })
     }
 
@@ -228,11 +249,15 @@ impl Presenter {
         let _: () = unsafe { msg_send![layer_ptr, setFrame: bounds] };
         // Keep `drawableSize` in sync with the view bounds * backing scale factor
         // so `nextDrawable()` always returns a texture matching the full screen.
+        // Round to whole pixels and update the tracked dimensions so the present
+        // path never forgets the real drawable size after a native frame snap.
         let scale = self.layer.contentsScale();
-        self.layer.setDrawableSize(NSSize::new(
-            size.width * scale,
-            size.height * scale,
-        ));
+        let phys_w = (size.width * scale).round().max(1.0) as u32;
+        let phys_h = (size.height * scale).round().max(1.0) as u32;
+        self.drawable_w.set(phys_w);
+        self.drawable_h.set(phys_h);
+        self.layer
+            .setDrawableSize(NSSize::new(phys_w as f64, phys_h as f64));
     }
 
     pub fn resize(&mut self, width: u32, height: u32, scale_factor: f64) {

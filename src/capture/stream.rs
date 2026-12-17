@@ -14,8 +14,8 @@ use objc2_foundation::{NSError, NSObject, NSObjectProtocol};
 use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTexture, MTLTextureDescriptor, MTLTextureUsage};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamFrameInfoStatus,
-    SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamFrameInfoDirtyRects,
+    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
 extern "C" {
@@ -30,6 +30,72 @@ extern "C" {
     fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
     fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
     fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
+}
+
+// IOSurface read-only access for the fast duplicate-frame pixel hash. Declared
+// here instead of enabling the extra `objc2-io-surface` features we don't need.
+#[link(name = "IOSurface", kind = "framework")]
+extern "C" {
+    fn IOSurfaceLock(buffer: *const c_void, options: u32, seed: *mut u32) -> i32;
+    fn IOSurfaceUnlock(buffer: *const c_void, options: u32, seed: *mut u32) -> i32;
+    fn IOSurfaceGetBaseAddress(buffer: *const c_void) -> *const u8;
+    fn IOSurfaceGetBytesPerRow(buffer: *const c_void) -> usize;
+}
+
+const IOSURFACE_LOCK_READ_ONLY: u32 = 0x0000_0001;
+const DUPLICATE_SKIP_WINDOW_SECS: f64 = 0.045;
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+// Minimal CoreGraphics FFI for forcing ScreenCaptureKit's output color space
+// to sRGB. Declared here instead of pulling `objc2-core-graphics` into Cargo.toml.
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    static kCGColorSpaceSRGB: *const c_void;
+}
+
+/// Caps the capture surface at ~1440p (2200 px wide) on Retina displays and
+/// rounds to even dimensions, matching the `SCStreamConfiguration` surface.
+pub(crate) fn capture_dimensions(pixel_width: u32, pixel_height: u32) -> (u32, u32) {
+    let mut capture_w = pixel_width.max(2);
+    let mut capture_h = pixel_height.max(2);
+    if capture_w > 2200 {
+        let scale = 2200.0 / capture_w as f64;
+        capture_w = 2200;
+        capture_h = ((capture_h as f64 * scale).round() as u32).max(2);
+    }
+    ((capture_w & !1).max(2), (capture_h & !1).max(2))
+}
+
+fn make_stream_config(
+    capture_w: u32,
+    capture_h: u32,
+    target_fps: u32,
+) -> Retained<SCStreamConfiguration> {
+    let config = unsafe { SCStreamConfiguration::new() };
+    unsafe {
+        config.setWidth(capture_w as usize);
+        config.setHeight(capture_h as usize);
+        config.setPixelFormat(0x42475241); // 'BGRA'
+        config.setQueueDepth(2);
+        config.setShowsCursor(false);
+        // Always fill the entire IOSurface with the captured window so
+        // ScreenCaptureKit never letterboxes/pillarboxes black margin bars.
+        let _: () = msg_send![&*config, setScalesToFit: objc2::runtime::Bool::YES];
+        // Explicit sRGB output so Display P3 panel values are converted at the
+        // capture source instead of being presented as sRGB (washed-out grays).
+        if !kCGColorSpaceSRGB.is_null() {
+            let _: () = msg_send![&*config, setColorSpaceName: kCGColorSpaceSRGB];
+        }
+        let interval = objc2_core_media::CMTime {
+            value: 1,
+            timescale: target_fps.max(1) as i32,
+            flags: objc2_core_media::CMTimeFlags(1),
+            epoch: 0,
+        };
+        config.setMinimumFrameInterval(interval);
+    }
+    config
 }
 
 /// Returns the ScreenCaptureKit frame status from the sample buffer attachments, if present.
@@ -55,6 +121,72 @@ unsafe fn sample_frame_status(sample_buffer: &CMSampleBuffer) -> Option<i32> {
         return None;
     }
     Some(status)
+}
+
+/// Returns `true` when the frame attachments carry a `DirtyRects` array and it
+/// is empty (WindowServer composited a duplicate window update).
+unsafe fn sample_dirty_rects_empty(sample_buffer: &CMSampleBuffer) -> bool {
+    let attachments =
+        CMSampleBufferGetSampleAttachmentsArray(sample_buffer as *const _ as *const c_void, 0);
+    if attachments.is_null() || CFArrayGetCount(attachments) <= 0 {
+        return false;
+    }
+    let dict = CFArrayGetValueAtIndex(attachments, 0);
+    if dict.is_null() {
+        return false;
+    }
+    let key = SCStreamFrameInfoDirtyRects as *const _ as *const c_void;
+    let value = CFDictionaryGetValue(dict, key);
+    if value.is_null() {
+        return false;
+    }
+    CFArrayGetCount(value) == 0
+}
+
+/// Ultra-fast 64-pixel FNV-1a fingerprint of the locked IOSurface. Used to
+/// reject duplicate compositor frames (identical pixels within a 45 ms window)
+/// without a GPU readback.
+unsafe fn sample_surface_hash(raw_surface: *mut IOSurfaceRef, w: usize, h: usize) -> Option<u64> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if IOSurfaceLock(
+        raw_surface as *const c_void,
+        IOSURFACE_LOCK_READ_ONLY,
+        std::ptr::null_mut(),
+    ) != 0
+    {
+        return None;
+    }
+    let base = IOSurfaceGetBaseAddress(raw_surface as *const c_void);
+    let stride = IOSurfaceGetBytesPerRow(raw_surface as *const c_void);
+    let mut hash = FNV_OFFSET_BASIS;
+    let has_pixels = !base.is_null() && stride >= w.saturating_mul(4);
+    if has_pixels {
+        // 8x8 grid of evenly spaced BGRA pixels.
+        for i in 0..64usize {
+            let gx = i % 8;
+            let gy = i / 8;
+            let px = gx * (w - 1) / 7;
+            let py = gy * (h - 1) / 7;
+            let offset = py * stride + px * 4;
+            let pixel = (base.add(offset) as *const u32).read_unaligned();
+            for byte in pixel.to_le_bytes() {
+                hash ^= byte as u64;
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+        }
+    }
+    IOSurfaceUnlock(
+        raw_surface as *const c_void,
+        IOSURFACE_LOCK_READ_ONLY,
+        std::ptr::null_mut(),
+    );
+    if has_pixels {
+        Some(hash)
+    } else {
+        None
+    }
 }
 
 pub struct CapturedFrame {
@@ -85,6 +217,14 @@ struct DelegateIvars {
     /// the bounded ring can drop a stale frame, so the HUD reports the true source
     /// FPS rather than the rate at which the render loop happened to pop frames.
     delivered: Arc<AtomicU64>,
+    /// Expected capture surface dimensions. Frames still carrying the previous
+    /// dimensions during an asynchronous `updateConfiguration` transition are
+    /// dropped so they never enter the queue with a mismatched size.
+    expected_size: Arc<Mutex<(u32, u32)>>,
+    /// FNV-1a fingerprint of the last accepted frame's sampled pixels.
+    last_frame_hash: Mutex<u64>,
+    /// `start_time` elapsed seconds when the last frame was accepted.
+    last_accepted_ts: Mutex<f64>,
     start_time: Instant,
 }
 
@@ -98,6 +238,7 @@ define_class!(
 
     unsafe impl SCStreamOutput for CaptureDelegate {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        #[allow(non_snake_case)]
         unsafe fn stream_didOutputSampleBuffer_ofType(
             &self,
             _stream: &SCStream,
@@ -131,6 +272,44 @@ define_class!(
                 return;
             }
 
+            // SCStream::updateConfiguration_completionHandler is asynchronous,
+            // so 1-3 frames after a resize can still carry the old dimensions.
+            // Drop them immediately instead of queuing a mismatched texture.
+            if let Ok(expected) = self.ivars().expected_size.lock() {
+                if (w as u32, h as u32) != *expected {
+                    unsafe { CFRelease(raw_surface as *const c_void) };
+                    return;
+                }
+            }
+
+            let now = self.ivars().start_time.elapsed().as_secs_f64();
+            let last_accepted = self
+                .ivars()
+                .last_accepted_ts
+                .lock()
+                .map(|t| *t)
+                .unwrap_or(0.0);
+            let within_dup_window = now - last_accepted < DUPLICATE_SKIP_WINDOW_SECS;
+            let surface_hash = unsafe { sample_surface_hash(raw_surface, w, h) };
+
+            // In windowed mode WindowServer composites duplicate window updates
+            // at 60 Hz even when the game renders at 30 FPS. Skip those
+            // duplicates while still letting static pause menus refresh at ~22 FPS.
+            if within_dup_window {
+                let dirty_empty = unsafe { sample_dirty_rects_empty(sample_buffer) };
+                let same_pixels = surface_hash.is_some_and(|hash| {
+                    self.ivars()
+                        .last_frame_hash
+                        .lock()
+                        .map(|last| *last == hash)
+                        .unwrap_or(false)
+                });
+                if dirty_empty || same_pixels {
+                    unsafe { CFRelease(raw_surface as *const c_void) };
+                    return;
+                }
+            }
+
             let desc = unsafe {
                 MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                     MTLPixelFormat::BGRA8Unorm,
@@ -152,7 +331,14 @@ define_class!(
                 return;
             };
 
-            let ts = self.ivars().start_time.elapsed().as_secs_f64();
+            if let Some(hash) = surface_hash {
+                if let Ok(mut last_hash) = self.ivars().last_frame_hash.lock() {
+                    *last_hash = hash;
+                }
+            }
+            if let Ok(mut last_ts) = self.ivars().last_accepted_ts.lock() {
+                *last_ts = now;
+            }
             self.ivars().delivered.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut guard) = self.ivars().frames.lock() {
                 // Drop the oldest frame when the ring is full so a slow consumer can
@@ -162,7 +348,7 @@ define_class!(
                 }
                 guard.push_back(CapturedFrame {
                     texture: tex,
-                    timestamp: ts,
+                    timestamp: now,
                 });
             }
         }
@@ -174,11 +360,15 @@ impl CaptureDelegate {
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         frames: Arc<Mutex<VecDeque<CapturedFrame>>>,
         delivered: Arc<AtomicU64>,
+        expected_size: Arc<Mutex<(u32, u32)>>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(DelegateIvars {
             device,
             frames,
             delivered,
+            expected_size,
+            last_frame_hash: Mutex::new(0),
+            last_accepted_ts: Mutex::new(0.0),
             start_time: Instant::now(),
         });
         unsafe { msg_send![super(this), init] }
@@ -191,8 +381,13 @@ pub struct ScreenCapture {
     _delegate: Retained<CaptureDelegate>,
     frames: Arc<Mutex<VecDeque<CapturedFrame>>>,
     delivered: Arc<AtomicU64>,
+    /// Dimensions the stream is expected to deliver (post-cap). Written on
+    /// `update_size` and read by the delegate to reject stale transition frames.
+    expected_size: Arc<Mutex<(u32, u32)>>,
     window_id: u32,
     owner_pid: i32,
+    /// Last `SCStreamConfiguration` capture surface dimensions (post-cap).
+    last_capture_size: (u32, u32),
 }
 
 impl ScreenCapture {
@@ -285,39 +480,23 @@ impl ScreenCapture {
         // Cap the capture buffer at ~1440p (2200 px wide) on Retina displays. The presenter
         // upscales cleanly to the full CAMetalLayer, while the smaller capture surface cuts
         // GPU memory bandwidth substantially so fullscreen mode holds a locked 30 -> 60 FPS.
-        let mut capture_w = pixel_width;
-        let mut capture_h = pixel_height;
-        if capture_w > 2200 {
-            let scale = 2200.0 / capture_w as f64;
-            capture_w = 2200;
-            capture_h = ((capture_h as f64 * scale).round() as u32).max(2);
-        }
-        capture_w = (capture_w & !1).max(2);
-        capture_h = (capture_h & !1).max(2);
+        let (capture_w, capture_h) = capture_dimensions(pixel_width, pixel_height);
 
         let filter = unsafe {
             SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
         };
-        let config = unsafe { SCStreamConfiguration::new() };
-        unsafe {
-            config.setWidth(capture_w as usize);
-            config.setHeight(capture_h as usize);
-            config.setPixelFormat(0x42475241); // 'BGRA'
-            config.setQueueDepth(2);
-            config.setShowsCursor(false);
-            let interval = objc2_core_media::CMTime {
-                value: 1,
-                timescale: target_fps.max(1) as i32,
-                flags: objc2_core_media::CMTimeFlags(1),
-                epoch: 0,
-            };
-            config.setMinimumFrameInterval(interval);
-        }
+        let config = make_stream_config(capture_w, capture_h, target_fps);
 
         #[allow(clippy::arc_with_non_send_sync)]
         let frames = Arc::new(Mutex::new(VecDeque::with_capacity(CAPTURE_QUEUE_CAPACITY)));
         let delivered = Arc::new(AtomicU64::new(0));
-        let delegate = CaptureDelegate::new(device, frames.clone(), delivered.clone());
+        let expected_size = Arc::new(Mutex::new((capture_w, capture_h)));
+        let delegate = CaptureDelegate::new(
+            device,
+            frames.clone(),
+            delivered.clone(),
+            expected_size.clone(),
+        );
 
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(
@@ -369,8 +548,10 @@ impl ScreenCapture {
             _delegate: delegate,
             frames,
             delivered,
+            expected_size,
             window_id,
             owner_pid,
+            last_capture_size: (capture_w, capture_h),
         })
     }
 
@@ -400,8 +581,48 @@ impl ScreenCapture {
         self.owner_pid
     }
 
-    /// Returns current logical (x, y, width, height) of the captured window on screen
+    /// Current post-cap capture surface dimensions matching the SCStream output.
+    pub fn capture_size(&self) -> (u32, u32) {
+        self.last_capture_size
+    }
+
+    /// Updates the stream configuration when the target window's pixel
+    /// dimensions change by at least 2 px (e.g. fullscreen <-> windowed).
+    pub fn update_size(&mut self, pixel_width: u32, pixel_height: u32, target_fps: u32) {
+        let (new_w, new_h) = capture_dimensions(pixel_width, pixel_height);
+        let (old_w, old_h) = self.last_capture_size;
+        if new_w.abs_diff(old_w) < 2 && new_h.abs_diff(old_h) < 2 {
+            return;
+        }
+        let new_config = make_stream_config(new_w, new_h, target_fps);
+        unsafe {
+            self.stream
+                .updateConfiguration_completionHandler(&new_config, None);
+        }
+        self.last_capture_size = (new_w, new_h);
+        if let Ok(mut expected) = self.expected_size.lock() {
+            *expected = (new_w, new_h);
+        }
+        // Flush old-resolution frames still queued and invalidate the duplicate
+        // fingerprint so the first post-resize frame is never skipped.
+        if let Ok(mut frames) = self.frames.lock() {
+            frames.clear();
+        }
+        if let Ok(mut hash) = self._delegate.ivars().last_frame_hash.lock() {
+            *hash = 0;
+        }
+        println!(
+            "[Capture] stream resized -> {}x{} px",
+            new_w, new_h
+        );
+    }
+
+    /// Returns current logical (x, y, width, height) of the captured window on screen.
+    /// Prefers live WindowServer bounds because `SCWindow::frame()` is cached/stale.
     pub fn target_bounds(&self) -> (f64, f64, f64, f64) {
+        if let Some(bounds) = crate::overlay::live_window_bounds(self.window_id) {
+            return bounds;
+        }
         let frame = unsafe { self.target_window.frame() };
         (
             frame.origin.x,
