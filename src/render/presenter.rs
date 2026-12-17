@@ -43,11 +43,12 @@ const LANCZOS_TG: usize = 16;
 struct PresentUniforms {
     scale: [f32; 2],
     offset: [f32; 2],
-    split_x: f32,
-    is_generated: i32,
     crop_top: f32,
-    _pad: f32,
+    is_generated: i32,
+    _pad: [f32; 2],
 }
+
+const _: () = assert!(std::mem::size_of::<PresentUniforms>() == 32);
 
 pub struct Presenter {
     layer: Retained<CAMetalLayer>,
@@ -279,6 +280,23 @@ impl Presenter {
         self.layer.setContentsScale(scale_factor);
         self.layer
             .setDrawableSize(NSSize::new(w as f64, h as f64));
+
+        // Keep the layer frame in lock-step with the hosting view. `resize` is
+        // called right after a native `NSWindow::setFrame:` (fullscreen /
+        // windowed transition), and updating `layer_frame_size` here prevents
+        // the change-gated `sync_layer_frame` from skipping the frame update
+        // and leaving a black uncomposited strip on the right edge.
+        let bounds: NSRect = unsafe { msg_send![&*self.ns_view, bounds] };
+        if bounds.size.width.is_finite()
+            && bounds.size.height.is_finite()
+            && bounds.size.width > 0.0
+            && bounds.size.height > 0.0
+        {
+            let layer_ptr: *const CAMetalLayer = Retained::as_ptr(&self.layer);
+            let _: () = unsafe { msg_send![layer_ptr, setFrame: bounds] };
+            self.layer_frame_size
+                .set((bounds.size.width, bounds.size.height));
+        }
     }
 
     /// Creates (or reuses) the MetalFX spatial scaler for the current geometry.
@@ -369,8 +387,6 @@ impl Presenter {
     pub fn present(
         &mut self,
         tex: &ProtocolObject<dyn MTLTexture>,
-        orig_tex: &ProtocolObject<dyn MTLTexture>,
-        split_x: f32,
         is_generated: bool,
         use_lanczos: bool,
     ) -> bool {
@@ -407,7 +423,6 @@ impl Presenter {
         let tex_h = tex.height().max(1) as u32;
         let src_aspect = tex_w as f32 / tex_h as f32;
         let dst_aspect = out_w as f32 / out_h as f32;
-        let aspect_diff = ((src_aspect - dst_aspect) / dst_aspect).abs();
 
         let (vp_w, vp_h, vp_x, vp_y): (u32, u32, u32, u32) = if self.fullscreen_scale {
             // Fullscreen scaling: aspect-preserving fit centered inside the
@@ -424,17 +439,12 @@ impl Presenter {
                 let w = ((out_h as f32 * src_aspect).round() as u32).clamp(1, out_w);
                 (w, h, (out_w - w) / 2, (out_h - h) / 2)
             }
-        } else if aspect_diff <= 0.12 {
-            // Within 12% of display aspect: stretch to fill, zero margins.
-            (out_w, out_h, 0, 0)
-        } else if src_aspect > dst_aspect {
-            let w = out_w;
-            let h = ((out_w as f32 / src_aspect).round() as u32).clamp(1, out_h);
-            (w, h, (out_w - w) / 2, (out_h - h) / 2)
         } else {
-            let h = out_h;
-            let w = ((out_h as f32 * src_aspect).round() as u32).clamp(1, out_w);
-            (w, h, (out_w - w) / 2, (out_h - h) / 2)
+            // Windowed (No Upscale): the overlay window is already sized 1:1 to
+            // the target window, so the capture always fills the whole drawable.
+            // Never aspect-fit here; a stale aspect ratio would otherwise leave
+            // a black uncomposited strip on the right edge.
+            (out_w, out_h, 0, 0)
         };
         // Any leftover margins are cleared to alpha 1 (black matte) in
         // fullscreen mode on an opaque layer, and to alpha 0 (transparent) in
@@ -470,9 +480,6 @@ impl Presenter {
         }
         self.metalfx_active = use_metalfx;
 
-        // Split-Screen keeps the raw capture on the left (`orig_tex`, bilinear /
-        // unscaled) and the MetalFX or Lanczos result on the right. Both are
-        // sampled with the same normalized UVs inside the exact same viewport.
         let present_tex: &ProtocolObject<dyn MTLTexture> = if use_metalfx {
             let mfx = self.metalfx.as_ref().expect("MetalFX scaler missing");
             &mfx.upscaled_tex
@@ -490,10 +497,9 @@ impl Presenter {
             // rectangle; the vertex shader's quad transform is identity here.
             scale: [1.0, 1.0],
             offset: [0.0, 0.0],
-            split_x,
-            is_generated: i32::from(is_generated),
             crop_top: self.crop_top_uv,
-            _pad: 0.0,
+            is_generated: i32::from(is_generated),
+            _pad: [0.0, 0.0],
         };
 
         let cmd = self
@@ -571,7 +577,6 @@ impl Presenter {
         });
         unsafe {
             enc.setFragmentTexture_atIndex(Some(present_tex), 0);
-            enc.setFragmentTexture_atIndex(Some(orig_tex), 1);
             enc.setFragmentSamplerState_atIndex(Some(&self.sam_linear), 0);
             let ptr = NonNull::new_unchecked(&uniforms as *const PresentUniforms as *mut c_void);
             enc.setVertexBytes_length_atIndex(ptr, std::mem::size_of::<PresentUniforms>(), 0);

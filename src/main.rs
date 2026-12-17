@@ -20,8 +20,10 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
-use crate::app::settings::{EngineKind, FgMode, FgQuality, Settings, UpscaleMode};
-use crate::app::telemetry::Telemetry;
+use crate::app::settings::{
+    keycode_display_name, EngineKind, FgMode, FgQuality, Settings, UpscaleMode,
+};
+use crate::app::telemetry::{HudSnapshot, Telemetry};
 use crate::capture::window_picker;
 use crate::capture::{ScreenCapture, WindowInfo};
 use crate::framegen::pacer::{PacerMath, TickKind};
@@ -29,8 +31,8 @@ use crate::framegen::FrameGen;
 use crate::overlay::{configure_overlay_window, snap_to_sc_rect, PanelAction};
 use crate::render::Presenter;
 
-const PANEL_WINDOW_WIDTH: f64 = 420.0;
-const PANEL_WINDOW_HEIGHT: f64 = 340.0;
+const PANEL_WINDOW_WIDTH: f64 = 560.0;
+const PANEL_WINDOW_HEIGHT: f64 = 430.0;
 const COUNTDOWN_SECS: u64 = 5;
 const FOCUS_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 const F6_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -49,8 +51,7 @@ struct FlowScaleApp {
     pacer: PacerMath,
     start_time: Instant,
     stats: Telemetry,
-    split_screen: bool,
-    cap_30fps: bool,
+    last_hud: HudSnapshot,
     target_window_id: u32,
     target_pid: i32,
     last_capture_time: f64,
@@ -81,8 +82,10 @@ impl FlowScaleApp {
             pacer: PacerMath::new(clamp_max, factor),
             start_time: Instant::now(),
             stats: Telemetry::new(),
-            split_screen: false,
-            cap_30fps: false,
+            last_hud: HudSnapshot {
+                expanded: "FlowScale\nFPS: -- -> --\n[F10: Compact]".to_string(),
+                compact: "-- -> -- FPS".to_string(),
+            },
             target_window_id: 0,
             target_pid: 0,
             last_capture_time: 0.0,
@@ -128,14 +131,54 @@ impl FlowScaleApp {
         }
     }
 
-    /// Toggles the 30fps source cap and drops the frame history so the newly
+    /// Toggles the compact HUD layout and refreshes the overlay label
+    /// immediately so the square card and FPS pill swap in the same frame.
+    fn toggle_hud_compact(&mut self) {
+        self.set_hud_compact(!self.settings.hud_compact);
+    }
+
+    fn set_hud_compact(&mut self, compact: bool) {
+        if self.settings.hud_compact == compact {
+            return;
+        }
+        self.settings.hud_compact = compact;
+        if !self.settings.show_hud {
+            return;
+        }
+        let text = if compact {
+            &self.last_hud.compact
+        } else {
+            &self.last_hud.expanded
+        };
+        if let Some(win) = &self.overlay_window {
+            win.set_title(text);
+            overlay::update_hud_text(win, text, compact);
+        }
+    }
+
+    /// Updates the source FPS cap and drops the frame history so the newly
     /// accepted cadence does not blend against stale frames.
-    fn toggle_cap_30fps(&mut self) {
-        self.cap_30fps = !self.cap_30fps;
+    fn set_fps_cap(&mut self, cap: u32) {
+        if self.settings.fps_cap == cap {
+            return;
+        }
+        self.settings.fps_cap = cap;
+        self.last_capture_time = 0.0;
         if let Some(fg) = &mut self.framegen {
             fg.reset_history();
         }
-        println!("30fps cap: {}", if self.cap_30fps { "30cap" } else { "uncap" });
+        if cap == 0 {
+            println!("Source FPS cap: uncapped");
+        } else {
+            println!("Source FPS cap: {} fps", cap);
+        }
+    }
+
+    /// Toggles between uncapped (`0`) and 30 fps so the F11 / `C` hotkeys keep
+    /// working with the new slider-backed source cap.
+    fn toggle_cap_30fps(&mut self) {
+        let next = if self.settings.fps_cap == 0 { 30 } else { 0 };
+        self.set_fps_cap(next);
     }
 
     fn cycle_quality(&mut self) {
@@ -199,10 +242,11 @@ impl FlowScaleApp {
         );
     }
 
-    /// F6 handler. Immediate capture when another app is frontmost; 5-second
-    /// countdown when FlowScale itself is focused. A short debounce prevents the
-    /// same key press being processed by both winit and the global CGEventTap.
-    fn toggle_capture_from_f6(&mut self) {
+    /// Activation hotkey handler. Starts or stops capture immediately: any
+    /// pending 5-second countdown is canceled rather than waited out. A short
+    /// debounce prevents a single physical press from being processed by both
+    /// the winit and global event-tap/polling paths.
+    fn toggle_capture_hotkey(&mut self) {
         let now = Instant::now();
         if let Some(last) = self.last_f6 {
             if now.duration_since(last) < F6_DEBOUNCE {
@@ -216,26 +260,22 @@ impl FlowScaleApp {
             return;
         }
 
-        let self_pid = std::process::id() as i32;
-        let front_pid = overlay::frontmost_pid();
-
-        if self.countdown_deadline.is_some() {
-            if front_pid != 0 && front_pid != self_pid {
-                self.countdown_deadline = None;
-                println!("F6: capturing frontmost app PID {} immediately.", front_pid);
-                self.start_capture_for_pid(front_pid);
-            } else {
-                self.countdown_deadline = None;
-                println!("Capture countdown canceled.");
-            }
-            return;
+        if self.countdown_deadline.take().is_some() {
+            println!("Capture countdown canceled.");
         }
 
+        let self_pid = std::process::id() as i32;
+        let front_pid = overlay::frontmost_pid();
         if front_pid != 0 && front_pid != self_pid {
-            println!("F6: capturing frontmost app PID {} immediately.", front_pid);
+            println!(
+                "Activation hotkey: capturing frontmost app PID {} immediately.",
+                front_pid
+            );
             self.start_capture_for_pid(front_pid);
         } else {
-            self.start_countdown();
+            // FlowScale itself is frontmost: still start immediately using the
+            // window picker / optional CLI filter instead of a countdown.
+            self.start_capture_frontmost();
         }
     }
 
@@ -285,6 +325,17 @@ impl FlowScaleApp {
                     overlay::set_overlay_opaque(overlay, fullscreen);
                 }
             }
+            PanelAction::SetFpsCap(cap) => self.set_fps_cap(cap),
+            PanelAction::SetShowHud(show) => {
+                self.settings.show_hud = show;
+                if self.capture.is_some() {
+                    if let Some(overlay) = &self.overlay_window {
+                        overlay::set_hud_visible(overlay, show);
+                    }
+                }
+            }
+            PanelAction::SetHudCompact(compact) => self.set_hud_compact(compact),
+            PanelAction::BeginHotkeyRecording => overlay::start_recording_hotkey(),
         }
     }
 
@@ -413,7 +464,7 @@ impl FlowScaleApp {
             None,
             true,
         );
-        overlay::set_hud_visible(&overlay, true);
+        overlay::set_hud_visible(&overlay, self.settings.show_hud);
         overlay::sync_overlay_with_target(
             &overlay,
             info.window_id,
@@ -425,7 +476,7 @@ impl FlowScaleApp {
 
         let label = format!("{} — {}", info.app_name, info.title);
         println!(
-            "Capturing: {} ({}x{} logical, {}x{} px) | F6: Stop | F7: Mode | F8: Engine | F9: Quality | F10: Split | Ctrl+Q: Quit",
+            "Capturing: {} ({}x{} logical, {}x{} px) | F6: Stop | F7: Mode | F8: Engine | F9: Quality | F10: Compact HUD | Ctrl+Q: Quit",
             label, info.width, info.height, pixel_w, pixel_h
         );
     }
@@ -503,9 +554,17 @@ impl ApplicationHandler for FlowScaleApp {
         let _ = crate::framegen::log_vt_support();
 
         overlay::start_global_hotkeys();
+        overlay::set_activation_hotkey(
+            self.settings.activation_keycode,
+            self.settings.activation_modifiers,
+        );
         panel_window.request_redraw();
         println!(
-            "FlowScale ready | Press F6 to capture the frontmost app, or use the Control Panel. Hotkeys: [F6: Scale/Stop, F7: Mode, F8: Engine, F9: Quality, F10: Split, C: 30fps cap, Ctrl+Q: Quit]"
+            "FlowScale ready | Activation hotkey: {} | F7: Mode, F8: Engine, F9: Quality, F10: Compact HUD, F11/C: FPS cap, Ctrl+Q: Quit | or use the Control Panel.",
+            keycode_display_name(
+                self.settings.activation_keycode,
+                self.settings.activation_modifiers
+            )
         );
 
         self.panel_window = Some(panel_window);
@@ -530,21 +589,25 @@ impl ApplicationHandler for FlowScaleApp {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 match event.logical_key {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
-                    Key::Named(NamedKey::F6) => {
-                        self.toggle_capture_from_f6();
+                    // Local fallback for the default activation binding when the
+                    // global event tap is unavailable (debounced in the handler).
+                    Key::Named(NamedKey::F6)
+                        if self.settings.activation_keycode == 97
+                            && self.settings.activation_modifiers == 0 =>
+                    {
+                        self.toggle_capture_hotkey();
                     }
                     Key::Named(NamedKey::F7) => self.cycle_mode(),
                     Key::Named(NamedKey::F8) => self.cycle_engine(),
                     Key::Named(NamedKey::F9) => self.cycle_quality(),
                     Key::Named(NamedKey::F10) => {
-                        self.split_screen = !self.split_screen;
+                        self.toggle_hud_compact();
                     }
                     Key::Named(NamedKey::F11) => {
                         self.toggle_cap_30fps();
                     }
                     Key::Character(ref c) if c.eq_ignore_ascii_case("c") => {
-                        self.cap_30fps = !self.cap_30fps;
-                        self.rebuild_pacer();
+                        self.toggle_cap_30fps();
                     }
                     _ => {}
                 }
@@ -571,14 +634,25 @@ impl ApplicationHandler for FlowScaleApp {
                     return;
                 }
 
+                // Pick up a newly recorded activation hotkey before dispatching.
+                if let Some((keycode, modifiers)) = overlay::poll_recorded_hotkey() {
+                    self.settings.activation_keycode = keycode;
+                    self.settings.activation_modifiers = modifiers;
+                    overlay::set_activation_hotkey(keycode, modifiers);
+                    println!(
+                        "Activation hotkey set to {}",
+                        keycode_display_name(keycode, modifiers)
+                    );
+                }
+
                 for hk in overlay::drain_global_hotkeys() {
                     match hk {
-                        overlay::GlobalHotkey::ToggleOverlay => self.toggle_capture_from_f6(),
+                        overlay::GlobalHotkey::ToggleOverlay => self.toggle_capture_hotkey(),
                         overlay::GlobalHotkey::CycleMode => self.cycle_mode(),
                         overlay::GlobalHotkey::ToggleNeural => self.cycle_engine(),
                         overlay::GlobalHotkey::CycleQuality => self.cycle_quality(),
-                        overlay::GlobalHotkey::ToggleSplit => {
-                            self.split_screen = !self.split_screen;
+                        overlay::GlobalHotkey::ToggleHudCompact => {
+                            self.toggle_hud_compact();
                         }
                         overlay::GlobalHotkey::ToggleCap30 => self.toggle_cap_30fps(),
                         overlay::GlobalHotkey::Quit => {
@@ -707,7 +781,6 @@ impl ApplicationHandler for FlowScaleApp {
                     .sync_source_frames(capture.delivered_frames());
 
                 let use_lanczos = matches!(self.settings.upscale_mode, UpscaleMode::Lanczos3);
-                let split_x = if self.split_screen { 0.5 } else { 0.0 };
 
                 // Once two source frames are queued, a newer frame C has arrived
                 // while `[A, B]` is still finishing. Waiting for the interpolation
@@ -721,22 +794,24 @@ impl ApplicationHandler for FlowScaleApp {
                         let gen_start = Instant::now();
                         let tex = fg.generate(decision.t);
                         let gen_duration = gen_start.elapsed();
-                        if presenter.present(tex, tex, split_x, true, use_lanczos) {
+                        if presenter.present(tex, true, use_lanczos) {
                             self.stats.record_generated(gen_duration);
                         }
-                        if let Some(hud_str) = self.stats.tick_hud(
+                        if let Some(snap) = self.stats.tick_hud(
                             self.settings.fg_mode.name(),
                             fg.engine,
                             fg.is_fallback(),
                             self.settings.fg_quality.name(),
-                            self.cap_30fps,
-                            self.split_screen,
+                            self.settings.fps_cap > 0,
                             presenter.metalfx_active(),
                         ) {
-                            if let Some(win) = &self.overlay_window {
-                                win.set_title(&hud_str);
-                                overlay::update_hud_text(win, &hud_str);
-                            }
+                            update_hud_from_snapshot(
+                                self.overlay_window.as_ref(),
+                                &mut self.last_hud,
+                                self.settings.hud_compact,
+                                self.settings.show_hud,
+                                snap,
+                            );
                         }
                         // At most one present per RedrawRequested: let the next
                         // display-paced redraw pop/tick the following frame.
@@ -751,9 +826,14 @@ impl ApplicationHandler for FlowScaleApp {
                 if backlogged || !pending_generated {
                     // Pop the next captured frame right after presenting any forced
                     // generated frame, so the ring drains and never evicts source frames.
+                    let min_interval = if self.settings.fps_cap > 0 {
+                        1.0 / (self.settings.fps_cap as f64) * 0.92
+                    } else {
+                        0.0
+                    };
                     while let Some(frame) = capture.pop_next_frame() {
-                        let accept = !self.cap_30fps
-                            || (frame.timestamp - self.last_capture_time >= 0.025);
+                        let accept = self.settings.fps_cap == 0
+                            || (frame.timestamp - self.last_capture_time >= min_interval);
                         if !accept {
                             continue;
                         }
@@ -773,14 +853,14 @@ impl ApplicationHandler for FlowScaleApp {
                 match decision.kind {
                     TickKind::Real => {
                         if let Some(tex) = fg.previous_frame() {
-                            if presenter.present(tex, tex, split_x, false, use_lanczos) {
+                            if presenter.present(tex, false, use_lanczos) {
                                 self.stats.record_real();
                             }
                         }
                     }
                     TickKind::Current => {
                         if let Some(tex) = fg.current_frame() {
-                            if presenter.present(tex, tex, split_x, false, use_lanczos) {
+                            if presenter.present(tex, false, use_lanczos) {
                                 self.stats.record_real();
                             }
                         }
@@ -789,7 +869,7 @@ impl ApplicationHandler for FlowScaleApp {
                         let gen_start = Instant::now();
                         let tex = fg.generate(decision.t);
                         let gen_duration = gen_start.elapsed();
-                        if presenter.present(tex, tex, split_x, true, use_lanczos) {
+                        if presenter.present(tex, true, use_lanczos) {
                             self.stats.record_generated(gen_duration);
                         }
                     }
@@ -802,19 +882,21 @@ impl ApplicationHandler for FlowScaleApp {
                     }
                 }
 
-                if let Some(hud_str) = self.stats.tick_hud(
+                if let Some(snap) = self.stats.tick_hud(
                     self.settings.fg_mode.name(),
                     fg.engine,
                     fg.is_fallback(),
                     self.settings.fg_quality.name(),
-                    self.cap_30fps,
-                    self.split_screen,
+                    self.settings.fps_cap > 0,
                     presenter.metalfx_active(),
                 ) {
-                    if let Some(win) = &self.overlay_window {
-                        win.set_title(&hud_str);
-                        overlay::update_hud_text(win, &hud_str);
-                    }
+                    update_hud_from_snapshot(
+                        self.overlay_window.as_ref(),
+                        &mut self.last_hud,
+                        self.settings.hud_compact,
+                        self.settings.show_hud,
+                        snap,
+                    );
                 }
 
                 if let Some(win) = self.driver_window() {
@@ -829,6 +911,28 @@ impl ApplicationHandler for FlowScaleApp {
         if let Some(win) = self.driver_window() {
             win.request_redraw();
         }
+    }
+}
+
+fn update_hud_from_snapshot(
+    overlay_window: Option<&Arc<Window>>,
+    last_hud: &mut HudSnapshot,
+    compact: bool,
+    show_hud: bool,
+    snap: HudSnapshot,
+) {
+    *last_hud = snap;
+    if !show_hud {
+        return;
+    }
+    let text = if compact {
+        &last_hud.compact
+    } else {
+        &last_hud.expanded
+    };
+    if let Some(win) = overlay_window {
+        win.set_title(text);
+        overlay::update_hud_text(win, text, compact);
     }
 }
 

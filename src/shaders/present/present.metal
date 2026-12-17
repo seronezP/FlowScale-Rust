@@ -6,11 +6,11 @@ struct PresentUniforms {
     // an exact pixel-aligned MTLViewport for aspect fitting).
     float2 scale;
     float2 offset;
-    float  splitX;
-    int    isGenerated;
     // Top UV fraction skipped to crop the macOS window titlebar / traffic
     // lights when upscaling a windowed capture (0.0 = no crop).
     float  cropTop;
+    int    isGenerated;
+    float2 _pad;
 };
 
 struct VertexOut {
@@ -38,20 +38,9 @@ vertex VertexOut present_vs(
 fragment float4 present_fs(
     VertexOut in                          [[stage_in]],
     texture2d<float, access::sample> genTex [[texture(0)]],
-    texture2d<float, access::sample> origTex [[texture(1)]],
-    sampler samLinear                     [[sampler(0)]],
-    constant PresentUniforms& u           [[buffer(0)]])
+    sampler samLinear                     [[sampler(0)]])
 {
-    // genTex may be Lanczos-upscaled to the viewport size while origTex stays
-    // at capture resolution, so both must be sampled with normalized UVs.
     const float2 uv = clamp(in.uv, float2(0.0f), float2(1.0f));
-    const float4 genColor  = genTex.sample(samLinear, uv, level(0.0f));
-    const float4 origColor = origTex.sample(samLinear, uv, level(0.0f));
-
-    const bool split = u.splitX > 0.01f;
-    float3 baseColor = (split && uv.x < u.splitX) ? origColor.rgb : genColor.rgb;
-    if (split && abs(uv.x - u.splitX) < 0.0015f) {
-        baseColor = float3(1.0f);
-    }
-    return float4(baseColor, 1.0f);
+    const float4 genColor = genTex.sample(samLinear, uv, level(0.0f));
+    return float4(genColor.rgb, 1.0f);
 }

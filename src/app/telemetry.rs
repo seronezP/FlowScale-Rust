@@ -8,6 +8,22 @@ const HUD_INTERVAL_SECS: f64 = 0.5;
 /// Weight applied to the newest GPU sample when smoothing the generation time.
 const GEN_MS_SMOOTHING: f32 = 0.3;
 
+/// Formatted HUD strings for the expanded square card and the compact FPS pill.
+#[derive(Debug, Clone, Default)]
+pub struct HudSnapshot {
+    pub expanded: String,
+    pub compact: String,
+}
+
+fn short_quality_name(name: &str) -> &str {
+    match name {
+        "Performance" => "Perf",
+        "Balanced" => "Bal",
+        "Quality" => "Qual",
+        other => other,
+    }
+}
+
 /// Frame counters and HUD formatting for the overlay title text.
 pub struct Telemetry {
     last_update: Instant,
@@ -55,7 +71,7 @@ impl Telemetry {
         self.gen_time_samples += 1;
     }
 
-    /// Returns a formatted HUD string at most once every 0.5s, or `None` while
+    /// Returns formatted HUD strings at most once every 0.5s, or `None` while
     /// the current measurement window is still open.
     #[allow(clippy::too_many_arguments)]
     pub fn tick_hud(
@@ -64,10 +80,9 @@ impl Telemetry {
         engine: EngineKind,
         engine_fallback: bool,
         quality_name: &str,
-        cap_30fps: bool,
-        split_screen: bool,
+        _cap_30fps: bool,
         metalfx_active: bool,
-    ) -> Option<String> {
+    ) -> Option<HudSnapshot> {
         let elapsed = self.last_update.elapsed().as_secs_f64();
         if elapsed < HUD_INTERVAL_SECS {
             return None;
@@ -89,23 +104,21 @@ impl Telemetry {
         };
 
         let engine_tag = engine.badge(engine_fallback);
-        let cap_tag = if cap_30fps { "30cap" } else { "uncap" };
-        let split_tag = if split_screen { " | SPLIT" } else { "" };
+        let quality_short = short_quality_name(quality_name);
         let mfx_tag = if metalfx_active { " | MFX" } else { "" };
 
-        let hud_str = format!(
-            "FlowScale [{} | {} | {}{}] | {}{}\nFPS: {:.1} -> {:.1} (+{:.1} gen) | GPU: {:.1}ms | F6: Overlay | F7: Mode | F8: Engine | F9: Qual | F10: Split | F11: 30cap",
-            mode_name,
-            engine_tag,
-            quality_name,
-            mfx_tag,
-            cap_tag,
-            split_tag,
+        let expanded = format!(
+            "FlowScale\nFPS: {:.0} -> {:.0} (+{:.0})\nMode: {} | {}\nQual: {}{}\nGPU: {:.1} ms\n[F10: Compact]",
             cap_fps,
             total_out,
             gen_fps,
+            mode_name,
+            engine_tag,
+            quality_short,
+            mfx_tag,
             self.smoothed_gen_ms,
         );
+        let compact = format!("{:.0} -> {:.0} FPS", cap_fps, total_out);
 
         self.source_frames = 0;
         self.presented_real = 0;
@@ -114,7 +127,7 @@ impl Telemetry {
         self.gen_time_samples = 0;
         self.last_update = Instant::now();
 
-        Some(hud_str)
+        Some(HudSnapshot { expanded, compact })
     }
 }
 
@@ -148,36 +161,37 @@ mod tests {
         let mut stats = Telemetry::new();
         stats.last_update = Instant::now() - Duration::from_secs(1);
         let hud = stats
-            .tick_hud(
-                "x2",
-                EngineKind::Vt,
-                true,
-                "Performance",
-                false,
-                false,
-                false,
-            )
+            .tick_hud("x2", EngineKind::Vt, true, "Performance", false, false)
             .expect("hud due");
         assert!(
-            hud.contains("[x2 | VT* | Performance]"),
-            "expected VT* fallback badge in HUD, got: {hud}"
+            hud.expanded.contains("Mode: x2 | VT*"),
+            "expected VT* fallback badge in HUD, got: {}",
+            hud.expanded
+        );
+        assert!(
+            hud.expanded.contains("Qual: Perf"),
+            "expected short quality name in HUD, got: {}",
+            hud.expanded
+        );
+        assert!(
+            hud.compact.ends_with("FPS"),
+            "expected compact FPS pill, got: {}",
+            hud.compact
         );
 
         stats.last_update = Instant::now() - Duration::from_secs(1);
         let hud = stats
-            .tick_hud(
-                "x2",
-                EngineKind::Vt,
-                false,
-                "Performance",
-                false,
-                false,
-                false,
-            )
+            .tick_hud("x2", EngineKind::Vt, false, "Performance", false, true)
             .expect("hud due");
         assert!(
-            hud.contains("[x2 | VT | Performance]"),
-            "expected VT badge in HUD, got: {hud}"
+            hud.expanded.contains("Mode: x2 | VT"),
+            "expected VT badge in HUD, got: {}",
+            hud.expanded
+        );
+        assert!(
+            hud.expanded.contains("Qual: Perf | MFX"),
+            "expected MFX badge in HUD, got: {}",
+            hud.expanded
         );
     }
 }

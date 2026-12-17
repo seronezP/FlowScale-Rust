@@ -181,22 +181,16 @@ pub fn snap_to_sc_rect(window: &Window, sc_x: f64, sc_y: f64, sc_w: f64, sc_h: f
             }
             _ => target_rect,
         };
-        let _: () = msg_send![ns_window, setFrame: target_rect, display: Bool::NO];
-        // `NSWindow` has no `-bounds` selector (only `NSView` does); asking the
-        // window for one raises `unrecognized selector`. Mirror the frame we
-        // just applied onto the content view so `Presenter::sync_layer_frame`
-        // always reads the up-to-date `NSView::bounds`.
-        let content: *mut AnyObject = msg_send![ns_window, contentView];
-        if !content.is_null() {
-            let content_bounds = NSRect::new(NSPoint::new(0.0, 0.0), target_rect.size);
-            let _: () = msg_send![content, setFrame: content_bounds];
-        }
+        // Apply the window frame and mirror it onto the content view atomically
+        // so `Presenter::sync_layer_frame` always reads an up-to-date
+        // `NSView::bounds` (no cropped / black right edge after a transition).
+        apply_window_frame(ns_window, target_rect);
     }
 }
 
 const HUD_LABEL_TAG: isize = 0x48554431; // 'HUD1'
 
-pub fn update_hud_text(window: &Window, text: &str) {
+pub fn update_hud_text(window: &Window, text: &str, compact: bool) {
     let Ok(handle) = window.window_handle() else {
         return;
     };
@@ -220,10 +214,28 @@ pub fn update_hud_text(window: &Window, text: &str) {
         }
 
         let view_bounds: NSRect = msg_send![content, bounds];
-        let hud_rect = NSRect::new(
-            NSPoint::new(12.0, (view_bounds.size.height - 54.0).max(4.0)),
-            NSSize::new(780.0, 44.0),
-        );
+        let (hud_rect, font_size, font_weight) = if compact {
+            (
+                NSRect::new(
+                    NSPoint::new(
+                        14.0,
+                        (view_bounds.size.height * 0.65 + 86.0).max(16.0),
+                    ),
+                    NSSize::new(130.0, 26.0),
+                ),
+                13.0f64,
+                0.6f64,
+            )
+        } else {
+            (
+                NSRect::new(
+                    NSPoint::new(14.0, (view_bounds.size.height * 0.65).max(16.0)),
+                    NSSize::new(178.0, 114.0),
+                ),
+                12.0f64,
+                0.5f64,
+            )
+        };
 
         let ns_text = NSString::from_str(text);
         let subviews: *mut AnyObject = msg_send![content, subviews];
@@ -242,6 +254,16 @@ pub fn update_hud_text(window: &Window, text: &str) {
                 let _: () = msg_send![subview, setFrame: hud_rect];
                 let _: () = msg_send![subview, setStringValue: &*ns_text];
                 let _: () = msg_send![subview, setHidden: Bool::NO];
+                if let Some(font_cls) = AnyClass::get(c"NSFont") {
+                    let font: *mut AnyObject = msg_send![
+                        font_cls,
+                        monospacedSystemFontOfSize: font_size,
+                        weight: font_weight
+                    ];
+                    if !font.is_null() {
+                        let _: () = msg_send![subview, setFont: font];
+                    }
+                }
                 return;
             }
         }
@@ -260,22 +282,19 @@ pub fn update_hud_text(window: &Window, text: &str) {
 
         let _: () = msg_send![label, setTag: HUD_LABEL_TAG];
         let _: () = msg_send![label, setBezeled: Bool::NO];
-        let _: () = msg_send![label, setDrawsBackground: Bool::YES];
+        let _: () = msg_send![label, setDrawsBackground: Bool::NO];
         let _: () = msg_send![label, setEditable: Bool::NO];
         let _: () = msg_send![label, setSelectable: Bool::NO];
         let cell: *mut AnyObject = msg_send![label, cell];
         if !cell.is_null() {
             let _: () = msg_send![cell, setWraps: Bool::YES];
         }
+        // Layer backing is required for the drop shadow to composite crisply
+        // over busy game scenes without an opaque background bar.
+        let _: () = msg_send![label, setWantsLayer: Bool::YES];
 
         if let Some(color_cls) = AnyClass::get(c"NSColor") {
-            let bg: *mut AnyObject = msg_send![
-                color_cls,
-                colorWithCalibratedRed: 0.05f64,
-                green: 0.05f64,
-                blue: 0.08f64,
-                alpha: 0.72f64
-            ];
+            let bg: *mut AnyObject = msg_send![color_cls, clearColor];
             if !bg.is_null() {
                 let _: () = msg_send![label, setBackgroundColor: bg];
             }
@@ -287,12 +306,41 @@ pub fn update_hud_text(window: &Window, text: &str) {
 
         if let Some(font_cls) = AnyClass::get(c"NSFont") {
             // `monospacedSystemFontOfSize:weight:` takes two CGFloat (f64) arguments.
-            let font: *mut AnyObject =
-                msg_send![font_cls, monospacedSystemFontOfSize: 12.0f64, weight: 0.4f64];
+            let font: *mut AnyObject = msg_send![
+                font_cls,
+                monospacedSystemFontOfSize: font_size,
+                weight: font_weight
+            ];
             if !font.is_null() {
                 let _: () = msg_send![label, setFont: font];
             }
         }
+
+        if let Some(shadow_cls) = AnyClass::get(c"NSShadow") {
+            let shadow_alloc: *mut AnyObject = msg_send![shadow_cls, alloc];
+            if !shadow_alloc.is_null() {
+                let shadow: *mut AnyObject = msg_send![shadow_alloc, init];
+                if !shadow.is_null() {
+                    let _: () =
+                        msg_send![shadow, setShadowOffset: NSSize::new(0.0, -1.0)];
+                    let _: () = msg_send![shadow, setShadowBlurRadius: 2.5f64];
+                    if let Some(color_cls) = AnyClass::get(c"NSColor") {
+                        let shadow_color: *mut AnyObject = msg_send![
+                            color_cls,
+                            colorWithCalibratedRed: 0.0f64,
+                            green: 0.0f64,
+                            blue: 0.0f64,
+                            alpha: 0.95f64
+                        ];
+                        if !shadow_color.is_null() {
+                            let _: () = msg_send![shadow, setShadowColor: shadow_color];
+                        }
+                    }
+                    let _: () = msg_send![label, setShadow: shadow];
+                }
+            }
+        }
+
         let _: () = msg_send![label, setStringValue: &*ns_text];
 
         let _: () = msg_send![content, addSubview: label];
