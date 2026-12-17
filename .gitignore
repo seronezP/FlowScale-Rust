@@ -1,4 +1,5 @@
 /dist
 /target
 /reference_cpp
+/screenshots
 .DS_Store

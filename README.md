@@ -46,7 +46,7 @@ SCStream (sRGB, Zero-Copy IOSurface)
 
 ### Build & Package
 ```bash
-git clone https://github.com && cd FlowScale-Rust
+git clone https://github.com/seronezP/FlowScale-Rust && cd FlowScale-Rust
 
 # Run tests
 cargo test
