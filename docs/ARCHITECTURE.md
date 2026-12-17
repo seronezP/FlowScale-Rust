@@ -181,3 +181,40 @@ which `compile_kernel` strips before prepending the real definitions.
   ordering is guaranteed by the shared `MTLCommandQueue`.
 - **Coordinates:** ScreenCaptureKit uses top-left origin; AppKit window frames
   use bottom-left. Convert via `snap_to_sc_rect(..., display: false)`.
+
+## Detailed Component Documentation
+
+These component-level documents expand on every domain, struct, shader pass,
+and platform workaround in the codebase:
+
+1. [01_APP_AND_MAIN_LOOP.md](01_APP_AND_MAIN_LOOP.md) — `FlowScaleApp`,
+   `resumed`/`window_event`/`about_to_wait`, Idle → Countdown → Active state
+   machine, capture start/stop, dynamic resize sync, telemetry/`Settings`.
+2. [02_CAPTURE_PIPELINE.md](02_CAPTURE_PIPELINE.md) — `ScreenCaptureKit`
+   `SCStream` configuration, `CMSampleBuffer` → `IOSurface` → `MTLTexture`
+   zero-copy path, ring buffer and duplicate-frame filtering, window picker,
+   live bounds updates, permissions/failure modes.
+3. [03_PACING_AND_SCHEDULER.md](03_PACING_AND_SCHEDULER.md) — `PacerMath`
+   phase scheduling, `TickKind` outputs, queue-depth backpressure handling,
+   predictive clamp behavior, and pacing tests.
+4. [04_FRAMEGEN_ORCHESTRATOR.md](04_FRAMEGEN_ORCHESTRATOR.md) — `FrameGen`
+   engine selection/fallback (`VT`/`CLASSIC`/`NEURAL`), history maintenance,
+   settings application, resize/`reset_history`, and HUD badge reporting.
+5. [05_VIDEOTOOLBOX_ENGINE.md](05_VIDEOTOOLBOX_ENGINE.md) — VideoToolbox
+   low-latency `VTFrameProcessor` frame interpolation, 420v NV12 conversion
+   shaders via `CVMetalTextureCache`, IOSurface-backed pixel pools, phase
+   snapping, support detection and runtime fallback.
+6. [06_CLASSIC_OPTICAL_FLOW.md](06_CLASSIC_OPTICAL_FLOW.md) — `ClassicFlowGen`
+   luma pyramids (`YChain`), bidirectional `FlowField`s, coarse/refine/smooth
+   passes, `warp_blend` occlusion and extrapolation logic, quality presets.
+7. [07_NEURAL_FLOWMASKLITE.md](07_NEURAL_FLOWMASKLITE.md) — `NeuralFlowGen`
+   FP16 `FlowMaskLite` inference, `FSNW v3` weights loader, pyramid caching,
+   `neural_flow` and `neural_warp` kernels, ping-pong outputs.
+8. [08_RENDER_AND_METALFX.md](08_RENDER_AND_METALFX.md) — `Presenter`
+   `CAMetalLayer`/sRGB setup, aspect-fit viewport, `MetalFxScaler` spatial
+   upscaling and 1:1 sharpening, Lanczos-3 fallback, split-screen present
+   shader and render pass.
+9. [09_OVERLAY_PANEL_AND_HOTKEYS.md](09_OVERLAY_PANEL_AND_HOTKEYS.md) —
+   AppKit overlay/Control Panel, `PanelAction` polling, HUD `'HUD1'` label,
+   coordinate Y-flip and live WindowServer bounds, `CGEventTap` and key-state
+   global hotkeys.
